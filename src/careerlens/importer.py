@@ -1,0 +1,271 @@
+"""Validate and import a CSV file of vacancies into PostgreSQL."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from urllib.parse import urlparse
+
+import psycopg
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[2]
+TRACKS = {"data_analyst", "system_analyst", "database_admin", "other"}
+REQUIRED_COLUMNS = {"source", "title", "company", "url", "track"}
+
+
+@dataclass(frozen=True)
+class VacancyRow:
+    source: str
+    external_id: str | None
+    title: str
+    company: str
+    url: str
+    location: str | None
+    track: str
+    posted_at: datetime | None
+    salary_min: Decimal | None
+    salary_max: Decimal | None
+    salary_currency: str | None
+    required_skills: tuple[str, ...]
+    preferred_skills: tuple[str, ...]
+
+
+@dataclass
+class ImportSummary:
+    created: int = 0
+    skipped: int = 0
+    errors: list[tuple[int, str]] = field(default_factory=list)
+
+
+def clean(value: str | None) -> str:
+    return (value or "").strip()
+
+
+def parse_salary(value: str | None, field_name: str) -> Decimal | None:
+    text = clean(value)
+    if not text:
+        return None
+    try:
+        amount = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError(f"поле {field_name}: ожидалось число") from exc
+    if not amount.is_finite() or amount < 0:
+        raise ValueError(f"поле {field_name}: значение должно быть неотрицательным числом")
+    return amount
+
+
+def parse_posted_at(value: str | None) -> datetime | None:
+    text = clean(value)
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("поле posted_at: ожидается дата ISO 8601") from exc
+    if parsed.tzinfo is None:
+        raise ValueError("поле posted_at: укажите часовой пояс, например Z или +03:00")
+    return parsed.astimezone(timezone.utc)
+
+
+def parse_skills(value: str | None) -> tuple[str, ...]:
+    normalized: list[str] = []
+    for item in (value or "").split(";"):
+        name = item.strip().lower()
+        if name and name not in normalized:
+            normalized.append(name)
+    return tuple(normalized)
+
+
+def parse_row(row: dict[str, str | None]) -> VacancyRow:
+    title = clean(row.get("title"))
+    company = clean(row.get("company"))
+    url = clean(row.get("url"))
+    track = clean(row.get("track"))
+    source = clean(row.get("source")) or "manual"
+
+    for name, value in (("title", title), ("company", company), ("url", url), ("track", track)):
+        if not value:
+            raise ValueError(f"обязательное поле {name} не заполнено")
+
+    parsed_url = urlparse(url)
+    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+        raise ValueError("поле url: укажите абсолютную ссылку HTTP или HTTPS")
+    if track not in TRACKS:
+        raise ValueError(f"поле track: допустимые значения — {', '.join(sorted(TRACKS))}")
+
+    salary_min = parse_salary(row.get("salary_min"), "salary_min")
+    salary_max = parse_salary(row.get("salary_max"), "salary_max")
+    if salary_min is not None and salary_max is not None and salary_min > salary_max:
+        raise ValueError("salary_min не может быть больше salary_max")
+
+    currency_text = clean(row.get("salary_currency")).upper()
+    if currency_text and not re.fullmatch(r"[A-Z]{3}", currency_text):
+        raise ValueError("поле salary_currency: укажите трёхбуквенный код валюты, например RUB")
+    if (salary_min is not None or salary_max is not None) and not currency_text:
+        raise ValueError("укажите salary_currency, если задана зарплата")
+
+    return VacancyRow(
+        source=source,
+        external_id=clean(row.get("external_id")) or None,
+        title=title,
+        company=company,
+        url=url,
+        location=clean(row.get("location")) or None,
+        track=track,
+        posted_at=parse_posted_at(row.get("posted_at")),
+        salary_min=salary_min,
+        salary_max=salary_max,
+        salary_currency=currency_text or None,
+        required_skills=parse_skills(row.get("required_skills")),
+        preferred_skills=parse_skills(row.get("preferred_skills")),
+    )
+
+
+def add_skill(conn: psycopg.Connection, name: str) -> int:
+    inserted = conn.execute(
+        "INSERT INTO skills (name) VALUES (%s) "
+        "ON CONFLICT (name) DO NOTHING RETURNING id",
+        (name,),
+    ).fetchone()
+    if inserted is not None:
+        return inserted[0]
+    existing = conn.execute("SELECT id FROM skills WHERE name = %s", (name,)).fetchone()
+    if existing is None:
+        raise RuntimeError(f"не удалось получить ID навыка {name!r}")
+    return existing[0]
+
+
+def insert_vacancy(conn: psycopg.Connection, vacancy: VacancyRow) -> bool:
+    """Insert one vacancy and its skills in a single transaction.
+
+    Return False when a uniqueness constraint identifies an existing vacancy.
+    """
+    with conn.transaction():
+        inserted = conn.execute(
+            """
+            INSERT INTO vacancies (
+                source, external_id, title, company, url, location, track,
+                posted_at, salary_min, salary_max, salary_currency
+            ) VALUES (
+                %(source)s, %(external_id)s, %(title)s, %(company)s, %(url)s,
+                %(location)s, %(track)s, %(posted_at)s, %(salary_min)s,
+                %(salary_max)s, %(salary_currency)s
+            )
+            ON CONFLICT DO NOTHING
+            RETURNING id
+            """,
+            {
+                "source": vacancy.source,
+                "external_id": vacancy.external_id,
+                "title": vacancy.title,
+                "company": vacancy.company,
+                "url": vacancy.url,
+                "location": vacancy.location,
+                "track": vacancy.track,
+                "posted_at": vacancy.posted_at,
+                "salary_min": vacancy.salary_min,
+                "salary_max": vacancy.salary_max,
+                "salary_currency": vacancy.salary_currency,
+            },
+        ).fetchone()
+        if inserted is None:
+            return False
+
+        vacancy_id = inserted[0]
+        requirements = {name: "required" for name in vacancy.required_skills}
+        for name in vacancy.preferred_skills:
+            requirements.setdefault(name, "preferred")
+
+        for name, requirement in requirements.items():
+            skill_id = add_skill(conn, name)
+            conn.execute(
+                """
+                INSERT INTO vacancy_skills (vacancy_id, skill_id, requirement)
+                VALUES (%s, %s, %s)
+                """,
+                (vacancy_id, skill_id, requirement),
+            )
+    return True
+
+
+def connect() -> psycopg.Connection:
+    dsn = os.getenv("DATABASE_URL")
+    if dsn:
+        return psycopg.connect(dsn, autocommit=True)
+    return psycopg.connect(
+        dbname=os.getenv("POSTGRES_DB", "careerlens"),
+        user=os.getenv("POSTGRES_USER", "careerlens_app"),
+        password=os.getenv("POSTGRES_PASSWORD", "change-me-locally"),
+        host=os.getenv("DB_HOST", "localhost"),
+        port=os.getenv("POSTGRES_PORT", "5432"),
+        autocommit=True,
+    )
+
+
+def import_csv(path: Path, conn: psycopg.Connection) -> ImportSummary:
+    summary = ImportSummary()
+    with path.open("r", encoding="utf-8-sig", newline="") as csv_file:
+        reader = csv.DictReader(csv_file)
+        if reader.fieldnames is None:
+            raise ValueError("CSV-файл пуст или в нём нет строки заголовков")
+        if len(reader.fieldnames) != len(set(reader.fieldnames)):
+            raise ValueError("в строке заголовков есть повторяющиеся названия колонок")
+        missing = REQUIRED_COLUMNS - set(reader.fieldnames)
+        if missing:
+            raise ValueError(f"в CSV не хватает колонок: {', '.join(sorted(missing))}")
+
+        for row in reader:
+            line_number = reader.line_num
+            if row is None or all(not clean(value) for value in row.values() if value is not None):
+                continue
+            if None in row:
+                summary.errors.append((line_number, "лишние значения: число колонок не совпадает с заголовком"))
+                continue
+            try:
+                vacancy = parse_row(row)
+                if insert_vacancy(conn, vacancy):
+                    summary.created += 1
+                else:
+                    summary.skipped += 1
+                    print(f"Строка {line_number}: пропуск — вакансия с таким URL или ID уже есть")
+            except (ValueError, psycopg.Error) as exc:
+                summary.errors.append((line_number, str(exc).strip()))
+    return summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Импортировать вакансии из CSV в CareerLens")
+    parser.add_argument("csv_file", type=Path, help="путь к CSV-файлу")
+    args = parser.parse_args()
+
+    load_dotenv(ROOT / ".env")
+    if not args.csv_file.is_file():
+        print(f"Файл не найден: {args.csv_file}", file=sys.stderr)
+        return 2
+
+    try:
+        with connect() as conn:
+            summary = import_csv(args.csv_file, conn)
+    except (OSError, UnicodeError, csv.Error, ValueError, psycopg.Error) as exc:
+        print(f"Импорт остановлен: {str(exc).strip()}", file=sys.stderr)
+        return 2
+
+    print(
+        f"Импорт завершён: добавлено {summary.created}, "
+        f"пропущено {summary.skipped}, ошибок {len(summary.errors)}"
+    )
+    for line_number, message in summary.errors:
+        print(f"Строка {line_number}: ошибка — {message}", file=sys.stderr)
+    return 1 if summary.errors else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
