@@ -55,6 +55,8 @@ FROM vacancies v LEFT JOIN applications a ON a.vacancy_id = v.id
 """
 VACANCY_FILTER = """
 WHERE (%(track)s::career_track IS NULL OR v.track = %(track)s)
+  AND (NOT %(tracked)s OR a.id IS NOT NULL)
+  AND (%(status)s::application_status IS NULL OR a.status = %(status)s)
   AND (strpos(lower(v.title), lower(%(search)s)) > 0
        OR strpos(lower(v.company), lower(%(search)s)) > 0
        OR strpos(lower(coalesce(v.location, '')), lower(%(search)s)) > 0)
@@ -159,9 +161,10 @@ def health(conn: DB):
 
 @app.get(PREFIX + "/vacancies")
 def list_vacancies(conn: DB, track: Track | None = None, search: str = Query("", max_length=100),
-                   limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0)):
-    params = dict(track=track, search=search.strip(), limit=limit, offset=offset)
-    count_sql = "SELECT count(*) FROM vacancies v " + VACANCY_FILTER
+                   limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
+                   tracked: bool = False, status: Status | None = None):
+    params = dict(track=track, search=search.strip(), limit=limit, offset=offset, tracked=tracked, status=status)
+    count_sql = "SELECT count(*) FROM vacancies v LEFT JOIN applications a ON a.vacancy_id = v.id " + VACANCY_FILTER
     listing_sql = VACANCY_DETAILS + VACANCY_FILTER + " ORDER BY v.created_at DESC, v.id LIMIT %(limit)s OFFSET %(offset)s"
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -308,3 +311,8 @@ def overview(conn: DB, track: Track | None = None,
         skills = select(conn, reports.SKILLS, params).fetchall()
         statuses = select(conn, reports.CURRENT_STATUSES, params).fetchall()
     return {**counts, **vacancies, "skills": skills, "statuses": statuses}
+
+
+@app.get(PREFIX + "/import/template", include_in_schema=False)
+def import_template():
+    return FileResponse(WEB / "template.csv", filename="vacancies.sample.csv", media_type="text/csv")

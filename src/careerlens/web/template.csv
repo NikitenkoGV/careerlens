@@ -1,0 +1,7 @@
+source,external_id,title,company,url,location,track,posted_at,salary_min,salary_max,salary_currency,required_skills,preferred_skills
+sample,,Junior Data Analyst,Example Analytics,https://jobs.example.invalid/da-001,Remote,data_analyst,2026-11-15T10:00:00Z,80000,120000,RUB,"sql;excel;python","power bi;postgresql"
+sample,,BI Analyst Intern,Example Metrics,https://jobs.example.invalid/da-002,Vladivostok,data_analyst,2026-11-18T09:30:00Z,50000,70000,RUB,"sql;power bi;excel","python;clickhouse"
+sample,,Junior System Analyst,Example Systems,https://jobs.example.invalid/sa-001,Remote,system_analyst,2026-11-17T12:00:00Z,90000,130000,RUB,"requirements;uml;sql","bpmn;rest api;postgresql"
+sample,,System Analyst Trainee,Example Platform,https://jobs.example.invalid/sa-002,Vladivostok,system_analyst,2026-11-20T08:00:00Z,60000,85000,RUB,"api;uml;documentation","bpmn;json;sql"
+sample,,Junior Database Administrator,Example Data,https://jobs.example.invalid/dba-001,Remote,database_admin,2026-11-14T07:00:00Z,85000,125000,RUB,"postgresql;sql;linux","backup;monitoring;docker"
+sample,,Database Support Specialist,Example Cloud,https://jobs.example.invalid/dba-002,Vladivostok,database_admin,2026-11-19T13:00:00Z,65000,95000,RUB,"sql;postgresql;linux","bash;backup;redis"

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CareerLens · Мой поиск работы</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/">Career<span>Lens</span></a>
+    <p class="brand-caption">Мой поиск работы</p>
+    <nav aria-label="Разделы">
+      <button type="button" class="nav-button active" data-view="vacancies" aria-current="page">Вакансии</button>
+      <button type="button" class="nav-button" data-view="applications">Отклики</button>
+      <button type="button" class="nav-button" data-view="analytics">Аналитика</button>
+    </nav>
+    <a class="api-link" href="/docs" target="_blank" rel="noopener">Документация API ↗</a>
+  </aside>
+  <main>
+    <header class="page-header">
+      <div>
+        <h1 id="page-title">Вакансии</h1>
+        <p id="page-description">Сохраняй интересные предложения и планируй отклики.</p>
+      </div>
+      <div class="actions">
+        <button id="open-import" type="button">Импорт CSV</button>
+        <button id="add-vacancy" type="button" class="primary">＋ Вакансия</button>
+      </div>
+    </header>
+    <p role="status" id="notice" hidden></p>
+    <div class="toolbar">
+      <label id="search-group">Поиск
+        <input id="search" type="search" placeholder="Должность, компания, город" maxlength="100">
+      </label>
+      <label>Направление
+        <select id="track"><option value="">Все направления</option></select>
+      </label>
+      <label id="status-group" hidden>Статус
+        <select id="status-filter"><option value="">Все статусы</option></select>
+      </label>
+      <label class="period" hidden>С <input type="date" id="from-date"></label>
+      <label class="period" hidden>По <input type="date" id="to-date"></label>
+    </div>
+
+    <section id="workspace" aria-busy="true">
+      <p class="empty">Загрузка…</p>
+    </section>
+  </main>
+
+  <dialog id="vacancy-dialog">
+    <form id="vacancy-form">
+      <div class="dialog-header"><h2 id="vacancy-title">Новая вакансия</h2><button type="button" data-close aria-label="Закрыть">×</button></div>
+      <div class="fields">
+        <label>Должность<input name="title" maxlength="200" required></label>
+        <label>Компания<input name="company" maxlength="200" required></label>
+        <label class="wide">Ссылка<input name="url" type="url" maxlength="2048" placeholder="https://" required></label>
+        <label>Направление<select name="track" required></select></label>
+        <label>Город или формат<input name="location" maxlength="200" placeholder="Например, удалённо"></label>
+        <label>Зарплата от<input name="salary_min" type="number" min="0" max="9999999999.99" step="0.01"></label>
+        <label>Зарплата до<input name="salary_max" type="number" min="0" max="9999999999.99" step="0.01"></label>
+        <label>Валюта<input name="salary_currency" maxlength="3" pattern="[A-Za-z]{3}" placeholder="RUB"></label>
+        <label>Дата публикации<input name="posted_at" type="datetime-local"></label>
+        <label class="wide">Обязательные навыки<input name="required_skills" placeholder="SQL; PostgreSQL; BPMN"></label>
+        <label class="wide">Желательные навыки<input name="preferred_skills" placeholder="Python; Docker"></label>
+      </div>
+      <p class="form-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button type="button" data-close>Отмена</button><button type="submit" class="primary">Сохранить</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="application-dialog">
+    <form id="application-form">
+      <div class="dialog-header"><h2 id="application-title">Отклик</h2><button type="button" data-close aria-label="Закрыть">×</button></div>
+      <div id="history"></div>
+      <div id="transition-fields">
+        <label id="transition-label">Следующий статус<select name="status"></select></label>
+        <label>Заметка<textarea name="note" rows="3" maxlength="2000" placeholder="Что произошло или о чём договорились"></textarea></label>
+      </div>
+      <p class="form-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button type="button" data-close>Закрыть</button><button type="submit" class="primary">Сохранить</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="import-dialog">
+    <form id="import-form">
+      <div class="dialog-header"><h2>Импорт CSV</h2><button type="button" data-close aria-label="Закрыть">×</button></div>
+      <p class="muted">Файл в UTF-8, до 2 МБ. Повторные вакансии будут пропущены.</p>
+      <p><a id="sample" href="/api/v1/import/template" download>Скачать пример CSV</a></p>
+      <label>Файл<input type="file" name="file" accept=".csv,text/csv" required></label>
+      <p class="form-error" role="alert" hidden></p>
+      <div id="import-result" role="status"></div>
+      <div class="dialog-actions"><button type="button" data-close>Закрыть</button><button type="submit" class="primary">Импортировать</button></div>
+    </form>
+  </dialog>
+</body>
+</html>
