@@ -11,14 +11,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import TextIO
+from urllib.parse import urlsplit
 
 import psycopg
 from dotenv import load_dotenv
+from psycopg import errors
 
-ROOT = Path(__file__).resolve().parents[2]
 TRACKS = {"data_analyst", "system_analyst", "database_admin", "other"}
-REQUIRED_COLUMNS = {"source", "title", "company", "url", "track"}
+REQUIRED_COLUMNS = {"title", "company", "url", "track"}
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,10 @@ def parse_posted_at(value: str | None) -> datetime | None:
         raise ValueError("поле posted_at: ожидается дата ISO 8601") from exc
     if parsed.tzinfo is None:
         raise ValueError("поле posted_at: укажите часовой пояс, например Z или +03:00")
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError("поле posted_at: дата вне допустимого диапазона") from exc
 
 
 def parse_skills(value: str | None) -> tuple[str, ...]:
@@ -95,8 +99,12 @@ def parse_row(row: dict[str, str | None]) -> VacancyRow:
         if not value:
             raise ValueError(f"обязательное поле {name} не заполнено")
 
-    parsed_url = urlparse(url)
-    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+    parsed_url = urlsplit(url)
+    if (
+        len(url) > 2048 or any(char.isspace() or ord(char) < 32 for char in url)
+        or parsed_url.scheme not in {"http", "https"} or not parsed_url.hostname
+        or parsed_url.username is not None or "\\" in url
+    ):
         raise ValueError("поле url: укажите абсолютную ссылку HTTP или HTTPS")
     if track not in TRACKS:
         raise ValueError(f"поле track: допустимые значения — {', '.join(sorted(TRACKS))}")
@@ -199,7 +207,7 @@ def insert_vacancy(conn: psycopg.Connection, vacancy: VacancyRow) -> bool:
 def connect() -> psycopg.Connection:
     dsn = os.getenv("DATABASE_URL")
     if dsn:
-        return psycopg.connect(dsn, autocommit=True)
+        return psycopg.connect(dsn, autocommit=True, connect_timeout=5)
     return psycopg.connect(
         dbname=os.getenv("POSTGRES_DB", "careerlens"),
         user=os.getenv("POSTGRES_USER", "careerlens_app"),
@@ -207,27 +215,33 @@ def connect() -> psycopg.Connection:
         host=os.getenv("DB_HOST", "localhost"),
         port=os.getenv("POSTGRES_PORT", "5432"),
         autocommit=True,
+        connect_timeout=5,
     )
 
 
 def import_csv(path: Path, conn: psycopg.Connection) -> ImportSummary:
-    summary = ImportSummary()
     with path.open("r", encoding="utf-8-sig", newline="") as csv_file:
-        reader = csv.DictReader(csv_file)
-        if reader.fieldnames is None:
-            raise ValueError("CSV-файл пуст или в нём нет строки заголовков")
-        if len(reader.fieldnames) != len(set(reader.fieldnames)):
-            raise ValueError("в строке заголовков есть повторяющиеся названия колонок")
-        missing = REQUIRED_COLUMNS - set(reader.fieldnames)
-        if missing:
-            raise ValueError(f"в CSV не хватает колонок: {', '.join(sorted(missing))}")
+        return import_rows(csv_file, conn)
 
-        for row in reader:
-            line_number = reader.line_num
-            if row is None or all(not clean(value) for value in row.values() if value is not None):
+
+def import_rows(csv_file: TextIO, conn: psycopg.Connection) -> ImportSummary:
+    summary = ImportSummary()
+    reader = csv.DictReader(csv_file, strict=True)
+    if not reader.fieldnames:
+        raise ValueError("CSV-файл пуст или в нём нет строки заголовков")
+    if len(reader.fieldnames) != len(set(reader.fieldnames)):
+        raise ValueError("в строке заголовков есть повторяющиеся названия колонок")
+    missing = REQUIRED_COLUMNS - set(reader.fieldnames)
+    if missing:
+        raise ValueError(f"в CSV не хватает колонок: {', '.join(sorted(missing))}")
+
+    try:
+        for record_number, row in enumerate(reader, start=2):
+            # Logical record number counts the header and treats quoted multiline fields as one record.
+            if None in row or any(value is None for value in row.values()):
+                summary.errors.append((record_number, "число полей не совпадает с заголовком"))
                 continue
-            if None in row:
-                summary.errors.append((line_number, "лишние значения: число колонок не совпадает с заголовком"))
+            if not any(clean(value) for value in row.values()):
                 continue
             try:
                 vacancy = parse_row(row)
@@ -235,9 +249,12 @@ def import_csv(path: Path, conn: psycopg.Connection) -> ImportSummary:
                     summary.created += 1
                 else:
                     summary.skipped += 1
-                    print(f"Строка {line_number}: пропуск — вакансия с таким URL или ID уже есть")
-            except (ValueError, psycopg.Error) as exc:
-                summary.errors.append((line_number, str(exc).strip()))
+            except ValueError as exc:
+                summary.errors.append((record_number, str(exc)))
+            except (errors.DataError, errors.IntegrityError) as exc:
+                summary.errors.append((record_number, exc.diag.message_primary or "ошибка данных"))
+    except csv.Error:
+        summary.errors.append((reader.line_num, "повреждён CSV; чтение остановлено"))
     return summary
 
 
@@ -246,7 +263,7 @@ def main() -> int:
     parser.add_argument("csv_file", type=Path, help="путь к CSV-файлу")
     args = parser.parse_args()
 
-    load_dotenv(ROOT / ".env")
+    load_dotenv(Path.cwd() / ".env")
     if not args.csv_file.is_file():
         print(f"Файл не найден: {args.csv_file}", file=sys.stderr)
         return 2
