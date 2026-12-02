@@ -1,0 +1,411 @@
+"""CareerLens web interface and REST API."""
+
+from __future__ import annotations
+
+import csv
+import logging
+from dataclasses import asdict
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from io import StringIO
+from pathlib import Path
+from typing import Annotated, Literal
+from uuid import UUID
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+from psycopg import Connection, OperationalError, errors
+from psycopg.rows import dict_row
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from careerlens import reports
+from careerlens.importer import add_vacancy_skills, connect, import_rows, insert_vacancy, parse_row
+
+load_dotenv(Path.cwd() / ".env")
+WEB = Path(__file__).with_name("web")
+MAX_CSV_BYTES = 2 * 1024 * 1024
+
+app = FastAPI(title="CareerLens", version="1.0.0", docs_url="/docs")
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
+app.mount("/assets", StaticFiles(directory=WEB), name="assets")
+
+Track = Literal["data_analyst", "system_analyst", "database_admin", "other"]
+Status = Literal["saved", "planned", "applied", "screening", "interview", "offer", "rejected", "withdrawn"]
+TRANSITIONS = {
+    "saved": ("planned", "withdrawn"),
+    "planned": ("applied", "withdrawn"),
+    "applied": ("screening", "interview", "offer", "rejected", "withdrawn"),
+    "screening": ("interview", "offer", "rejected", "withdrawn"),
+    "interview": ("offer", "rejected", "withdrawn"),
+    "offer": (),
+    "rejected": (),
+    "withdrawn": (),
+}
+
+VACANCY_DETAILS = """
+SELECT v.*, a.id AS application_id, a.status AS application_status, a.applied_at,
+       ARRAY(SELECT s.name FROM vacancy_skills vs JOIN skills s ON s.id = vs.skill_id
+             WHERE vs.vacancy_id = v.id AND vs.requirement = 'required' ORDER BY s.name) AS required_skills,
+       ARRAY(SELECT s.name FROM vacancy_skills vs JOIN skills s ON s.id = vs.skill_id
+             WHERE vs.vacancy_id = v.id AND vs.requirement = 'preferred' ORDER BY s.name) AS preferred_skills
+FROM vacancies v LEFT JOIN applications a ON a.vacancy_id = v.id
+"""
+VACANCY_FILTER = """
+WHERE (%(track)s::career_track IS NULL OR v.track = %(track)s)
+  AND (NOT %(tracked)s OR a.id IS NOT NULL)
+  AND (%(status)s::application_status IS NULL OR a.status = %(status)s)
+  AND (strpos(lower(v.title), lower(%(search)s)) > 0
+       OR strpos(lower(v.company), lower(%(search)s)) > 0
+       OR strpos(lower(coalesce(v.location, '')), lower(%(search)s)) > 0)
+"""
+
+
+class VacancyInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    title: str = Field(min_length=1, max_length=200)
+    company: str = Field(min_length=1, max_length=200)
+    url: str = Field(min_length=1, max_length=2048)
+    track: Track
+    source: str = Field(default="manual", max_length=80)
+    external_id: str | None = Field(default=None, max_length=200)
+    location: str | None = Field(default=None, max_length=200)
+    posted_at: str | None = Field(default=None, max_length=50)
+    salary_min: str | float | None = None
+    salary_max: str | float | None = None
+    salary_currency: str | None = Field(default=None, max_length=3)
+    required_skills: str | list[str] = ""
+    preferred_skills: str | list[str] = ""
+
+    def to_row(self):
+        values = self.model_dump()
+        for key in ("required_skills", "preferred_skills"):
+            if isinstance(values[key], list):
+                values[key] = ";".join(values[key])
+        for key in ("salary_min", "salary_max"):
+            if values[key] is not None:
+                values[key] = str(values[key])
+        try:
+            return parse_row(values)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+
+class NoteInput(BaseModel):
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class ApplicationInput(NoteInput):
+    vacancy_id: UUID
+
+
+class StatusInput(NoteInput):
+    status: Status
+
+
+class Health(BaseModel):
+    status: Literal["ok"]
+    database: Literal["ok"]
+
+
+class VacancyOut(BaseModel):
+    id: UUID
+    title: str
+    company: str
+    url: str
+    track: Track
+    source: str
+    external_id: str | None
+    location: str | None
+    description: str | None
+    posted_at: datetime | None
+    salary_min: Decimal | None
+    salary_max: Decimal | None
+    salary_currency: str | None
+    created_at: datetime
+    updated_at: datetime
+    application_id: UUID | None
+    application_status: Status | None
+    applied_at: datetime | None
+    required_skills: list[str]
+    preferred_skills: list[str]
+
+
+class VacancyPage(BaseModel):
+    items: list[VacancyOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class ApplicationOut(BaseModel):
+    id: UUID
+    vacancy_id: UUID
+    status: Status
+    applied_at: datetime | None
+    note: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ApplicationEvent(BaseModel):
+    id: int
+    application_id: UUID
+    from_status: Status | None
+    to_status: Status
+    changed_at: datetime
+    note: str | None
+
+
+class ApplicationHistory(ApplicationOut):
+    events: list[ApplicationEvent]
+    allowed_statuses: list[Status]
+
+
+class ImportResult(BaseModel):
+    created: int
+    skipped: int
+    errors: list[tuple[int, str]]
+
+
+class SkillCount(BaseModel):
+    name: str
+    mentions: int
+    required: int
+    preferred: int
+
+
+class StatusCount(BaseModel):
+    status: Status
+    count: int
+
+
+class AnalyticsOverview(BaseModel):
+    vacancies_count: int
+    salary_count: int
+    applications_count: int
+    responses_count: int
+    interview_count: int
+    offer_count: int
+    response_rate: float | None
+    median_response_hours: float | None
+    skills: list[SkillCount]
+    statuses: list[StatusCount]
+
+
+@app.middleware("http")
+async def same_origin_writes(request: Request, call_next):
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        origin = request.headers.get("origin")
+        expected = f"{request.url.scheme}://{request.headers.get('host')}"
+        if (origin and origin != expected) or request.headers.get("sec-fetch-site") == "cross-site":
+            return JSONResponse({"detail": "Запрос должен исходить из CareerLens."}, status_code=403)
+        if request.method != "DELETE":
+            expected_type = "text/csv" if request.url.path == "/api/v1/import" else "application/json"
+            if request.headers.get("content-type", "").split(";")[0].strip().lower() != expected_type:
+                return JSONResponse({"detail": f"Ожидается Content-Type: {expected_type}."}, status_code=415)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(OperationalError)
+@app.exception_handler(errors.UndefinedTable)
+async def unavailable(_request: Request, exc: Exception):
+    logging.getLogger(__name__).error("Database unavailable: %s", type(exc).__name__)
+    return JSONResponse({"detail": "База недоступна. Проверьте запуск PostgreSQL и миграции."}, status_code=503)
+
+
+@app.exception_handler(errors.DataError)
+async def invalid_data(_request: Request, exc: Exception):
+    return JSONResponse({"detail": "Некоторые значения выходят за допустимые пределы."}, status_code=422)
+
+
+def database():
+    with connect() as conn:
+        yield conn
+
+
+def select(conn, sql, params=()):
+    return conn.cursor(row_factory=dict_row).execute(sql, params)
+
+
+DB = Annotated[Connection, Depends(database)]
+PREFIX = "/api/v1"
+
+
+@app.get("/", include_in_schema=False)
+def homepage():
+    return FileResponse(WEB / "index.html")
+
+
+@app.get(PREFIX + "/health", response_model=Health)
+def health(conn: DB):
+    conn.execute("SELECT id FROM vacancies LIMIT 0")
+    return {"status": "ok", "database": "ok"}
+
+
+@app.get(PREFIX + "/vacancies", response_model=VacancyPage)
+def list_vacancies(conn: DB, track: Track | None = None, search: str = Query("", max_length=100),
+                   limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
+                   tracked: bool = False, status: Status | None = None):
+    params = dict(track=track, search=search.strip(), limit=limit, offset=offset, tracked=tracked, status=status)
+    count_sql = "SELECT count(*) FROM vacancies v LEFT JOIN applications a ON a.vacancy_id = v.id " + VACANCY_FILTER
+    listing_sql = VACANCY_DETAILS + VACANCY_FILTER + " ORDER BY v.created_at DESC, v.id LIMIT %(limit)s OFFSET %(offset)s"
+    with conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        total = conn.execute(count_sql, params).fetchone()[0]
+        items = select(conn, listing_sql, params).fetchall()
+    return dict(items=items, total=total, limit=limit, offset=offset)
+
+
+def vacancy_details(conn, vacancy_id):
+    row = select(conn, VACANCY_DETAILS + " WHERE v.id = %s", (vacancy_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Вакансия не найдена.")
+    return row
+
+
+@app.post(PREFIX + "/vacancies", status_code=201, response_model=VacancyOut)
+def create_vacancy(payload: VacancyInput, conn: DB):
+    vacancy = payload.to_row()
+    with conn.transaction():
+        if not insert_vacancy(conn, vacancy):
+            raise HTTPException(409, "Вакансия с этой ссылкой или внешним ID уже есть.")
+        vacancy_id = conn.execute("SELECT id FROM vacancies WHERE url = %s", (vacancy.url,)).fetchone()[0]
+        return vacancy_details(conn, vacancy_id)
+
+
+@app.put(PREFIX + "/vacancies/{vacancy_id}", response_model=VacancyOut)
+def edit_vacancy(vacancy_id: UUID, payload: VacancyInput, conn: DB):
+    vacancy = payload.to_row()
+    try:
+        with conn.transaction():
+            updated = conn.execute(
+                """UPDATE vacancies SET title=%(title)s, company=%(company)s, url=%(url)s,
+                      track=%(track)s, location=%(location)s, source=%(source)s, external_id=%(external_id)s,
+                      posted_at=%(posted_at)s, salary_min=%(salary_min)s, salary_max=%(salary_max)s,
+                      salary_currency=%(salary_currency)s, updated_at=now()
+                   WHERE id=%(id)s RETURNING id""",
+                {**asdict(vacancy), "id": vacancy_id},
+            ).fetchone()
+            if updated is None:
+                raise HTTPException(404, "Вакансия не найдена.")
+            conn.execute("DELETE FROM vacancy_skills WHERE vacancy_id = %s", (vacancy_id,))
+            add_vacancy_skills(conn, vacancy_id, vacancy)
+            return vacancy_details(conn, vacancy_id)
+    except errors.UniqueViolation as exc:
+        raise HTTPException(409, "Вакансия с этой ссылкой или внешним ID уже есть.") from exc
+
+
+@app.delete(PREFIX + "/vacancies/{vacancy_id}", status_code=204)
+def delete_vacancy(vacancy_id: UUID, conn: DB):
+    try:
+        deleted = conn.execute("DELETE FROM vacancies WHERE id = %s RETURNING id", (vacancy_id,)).fetchone()
+    except errors.ForeignKeyViolation as exc:
+        raise HTTPException(409, "У вакансии есть отклик с историей.") from exc
+    if deleted is None:
+        raise HTTPException(404, "Вакансия не найдена.")
+    return Response(status_code=204)
+
+
+@app.post(PREFIX + "/applications", status_code=201, response_model=ApplicationOut)
+def create_application(payload: ApplicationInput, conn: DB):
+    try:
+        with conn.transaction():
+            item = select(
+                conn, "INSERT INTO applications (vacancy_id, note) VALUES (%s, %s) RETURNING *",
+                (payload.vacancy_id, payload.note),
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO application_events (application_id, to_status, note) VALUES (%s, 'saved', %s)",
+                (item["id"], payload.note),
+            )
+            return item
+    except errors.ForeignKeyViolation as exc:
+        raise HTTPException(404, "Вакансия не найдена.") from exc
+    except errors.UniqueViolation as exc:
+        raise HTTPException(409, "Отклик для этой вакансии уже есть.") from exc
+
+
+@app.get(PREFIX + "/applications/{application_id}", response_model=ApplicationHistory)
+def application_history(application_id: UUID, conn: DB):
+    with conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        item = select(conn, "SELECT * FROM applications WHERE id = %s", (application_id,)).fetchone()
+        if item is None:
+            raise HTTPException(404, "Отклик не найден.")
+        events = select(conn, "SELECT * FROM application_events WHERE application_id = %s ORDER BY changed_at DESC, id DESC",
+                        (application_id,)).fetchall()
+        return {**item, "events": events, "allowed_statuses": TRANSITIONS[item["status"]]}
+
+
+@app.patch(PREFIX + "/applications/{application_id}/status", response_model=ApplicationOut)
+def change_status(application_id: UUID, payload: StatusInput, conn: DB):
+    with conn.transaction():
+        row = conn.execute("SELECT status FROM applications WHERE id = %s FOR UPDATE", (application_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Отклик не найден.")
+        previous = row[0]
+        if payload.status not in TRANSITIONS[previous]:
+            raise HTTPException(422, "Этот переход между статусами недоступен.")
+        changed_at = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        updated = select(
+            conn, """UPDATE applications SET status=%(status)s::application_status, updated_at=%(changed_at)s,
+                          applied_at=CASE WHEN %(status)s::application_status='applied' THEN %(changed_at)s ELSE applied_at END
+                     WHERE id=%(id)s RETURNING *""",
+            dict(status=payload.status, id=application_id, changed_at=changed_at),
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO application_events (application_id, from_status, to_status, note, changed_at) VALUES (%s,%s,%s,%s,%s)",
+            (application_id, previous, payload.status, payload.note, changed_at),
+        )
+        return updated
+
+
+def read_import(raw: bytes):
+    with connect() as conn:
+        return asdict(import_rows(StringIO(raw.decode("utf-8-sig"), newline=""), conn))
+
+
+@app.post(PREFIX + "/import", response_model=ImportResult, openapi_extra={
+    "requestBody": {"required": True, "content": {"text/csv": {"schema": {"type": "string"}}}},
+})
+async def upload_csv(request: Request):
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > MAX_CSV_BYTES:
+            raise HTTPException(413, "Размер CSV превышает 2 МБ.")
+        data.extend(chunk)
+    try:
+        return await run_in_threadpool(read_import, bytes(data))
+    except (ValueError, csv.Error) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get(PREFIX + "/analytics/overview", response_model=AnalyticsOverview)
+def overview(conn: DB, track: Track | None = None,
+             from_date: date | None = Query(None, alias="from"), to_date: date | None = Query(None, alias="to")):
+    first = from_date or date(1, 1, 1)
+    last = to_date or datetime.now(timezone.utc).date()
+    if first > last or last == date.max:
+        raise HTTPException(422, "Укажите допустимый диапазон дат.")
+    params = dict(track=track, start=datetime.combine(first, time.min, timezone.utc),
+                  end=datetime.combine(last + timedelta(days=1), time.min, timezone.utc))
+    with conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        counts = select(conn, reports.COUNTS, params).fetchone()
+        vacancies = select(conn, reports.VACANCY_COUNTS, params).fetchone()
+        skills = select(conn, reports.SKILLS, params).fetchall()
+        statuses = select(conn, reports.CURRENT_STATUSES, params).fetchall()
+    return {**counts, **vacancies, "skills": skills, "statuses": statuses}
+
+
+@app.get(PREFIX + "/import/template", include_in_schema=False)
+def import_template():
+    return FileResponse(WEB / "template.csv", filename="vacancies.sample.csv", media_type="text/csv")

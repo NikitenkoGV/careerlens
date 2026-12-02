@@ -1,44 +1,43 @@
 # Эксплуатация PostgreSQL
 
-## Запуск и проверка
+## Инициализация
+
+`docker compose up -d --build` запускает PostgreSQL и приложение. `docker compose ps` показывает состояние контейнеров. Порты опубликованы на `127.0.0.1`.
+
+Образ PostgreSQL применяет `001_initial_schema.sql` при создании пустого тома. Существующий том из предыдущей версии уже содержит эту схему. Для новой базы вне Compose выполни:
 
 ```bash
-cp .env.example .env
-# Измените POSTGRES_PASSWORD в .env
-docker compose up -d db
-docker compose ps
-docker compose exec db pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+psql -v ON_ERROR_STOP=1 "$DATABASE_URL" -f db/migrations/001_initial_schema.sql
 ```
 
-Инициализационный SQL монтируется в `/docker-entrypoint-initdb.d` и запускается только при создании пустого тома. Для локальной учебной базы миграцию можно применить вручную:
+Миграция применяется один раз. Настройки `POSTGRES_USER` и `POSTGRES_PASSWORD` используются при первичной инициализации тома. Для смены пароля в существующей базе сначала поменяй его у роли PostgreSQL, затем обнови `.env` и пересоздай контейнер приложения. Роль из `POSTGRES_USER` владеет учебной базой и имеет права администратора контейнера PostgreSQL.
 
-```bash
-docker compose exec -T db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" < db/migrations/001_initial_schema.sql
+## Резервное копирование
+
+Для одинаковой работы в PowerShell и Bash сначала сохрани бинарный дамп в контейнере, затем скопируй на компьютер:
+
+```text
+docker compose exec db sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc -f /tmp/careerlens.dump'
+docker compose cp db:/tmp/careerlens.dump ./careerlens.dump
 ```
 
-Команда повторного применения завершится ошибкой, потому что типы уже существуют. Для дальнейших изменений создавайте новый файл `002_...sql` и применяйте каждый файл ровно один раз. В следующих итерациях добавим таблицу учёта применённых миграций.
+Пробное восстановление в пустую отдельную базу:
 
-## Пользователь и доступ
-
-Compose создаёт пользователя приложения из `.env`. Не используйте его пароль в репозитории. Порт БД открыт на localhost для разработки; для удалённого размещения уберите публичную публикацию порта и подключайте API к внутренней сети контейнеров.
-
-## Резервная копия и восстановление
-
-```bash
-docker compose exec -T db pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc > careerlens.dump
-createdb -h localhost -p "$POSTGRES_PORT" -U "$POSTGRES_USER" careerlens_restore
-pg_restore -h localhost -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d careerlens_restore --no-owner careerlens.dump
+```text
+docker compose cp ./careerlens.dump db:/tmp/restore.dump
+docker compose exec db sh -c 'createdb -U "$POSTGRES_USER" careerlens_restore'
+docker compose exec db sh -c 'pg_restore --exit-on-error --no-owner -U "$POSTGRES_USER" -d careerlens_restore /tmp/restore.dump'
+docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d careerlens_restore -c "SELECT count(*) FROM vacancies"'
 ```
 
-Проверяйте восстановление на отдельной базе. Наличие файла бэкапа без успешной пробной загрузки не подтверждает, что его можно восстановить.
+Сверь количество вакансий, откликов и событий с исходной базой на момент создания копии.
 
-## Базовая диагностика
+## Диагностика
 
 ```sql
 SELECT current_database(), current_user, now();
-SELECT table_name FROM information_schema.tables
-WHERE table_schema = 'public' ORDER BY table_name;
+SELECT relname, n_live_tup FROM pg_stat_user_tables ORDER BY relname;
 SELECT indexrelname, idx_scan FROM pg_stat_user_indexes ORDER BY idx_scan;
 ```
 
-Проверяйте планы для часто используемых запросов через `EXPLAIN (ANALYZE, BUFFERS)`. `ANALYZE` исполняет запрос, поэтому для изменяющих данных команд используйте `EXPLAIN` без `ANALYZE`.
+Для часто используемых SELECT-запросов сравнивай планы через `EXPLAIN (ANALYZE, BUFFERS)` на данных подходящего объёма. `ANALYZE` выполняет запрос.

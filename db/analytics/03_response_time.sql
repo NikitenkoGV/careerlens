@@ -1,4 +1,4 @@
--- Time from an 'applied' event to the first screening/interview event.
+-- Time from an 'applied' event to the first employer response.
 -- Results are grouped by calendar month of the first response.
 WITH first_application AS (
     SELECT application_id, MIN(changed_at) AS applied_at
@@ -13,7 +13,7 @@ first_response AS (
         fa.applied_at
     FROM application_events e
     JOIN first_application fa ON fa.application_id = e.application_id
-    WHERE e.to_status IN ('screening', 'interview')
+    WHERE e.to_status IN ('screening', 'interview', 'offer', 'rejected')
       AND e.changed_at >= fa.applied_at
     GROUP BY e.application_id, fa.applied_at
 )

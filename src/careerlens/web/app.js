@@ -1,0 +1,419 @@
+const tracks = {
+  system_analyst: "Системный аналитик",
+  data_analyst: "Аналитик данных",
+  database_admin: "Администратор БД",
+  other: "Другое",
+};
+const statuses = {
+  saved: "Сохранён", planned: "Запланирован", applied: "Отправлен",
+  screening: "Первичный отбор", interview: "Интервью",
+  offer: "Оффер", rejected: "Отказ", withdrawn: "Отозван",
+};
+const views = {
+  vacancies: ["Вакансии", "Сохраняй интересные предложения и планируй отклики."],
+  applications: ["Отклики", "Отслеживай этапы и договорённости по каждой вакансии."],
+  analytics: ["Аналитика", "Сравни требования к профессиям и результаты своих откликов."],
+};
+
+const byId = (id) => document.getElementById(id);
+const workspace = byId("workspace");
+const vacancyForm = byId("vacancy-form");
+const applicationForm = byId("application-form");
+const importForm = byId("import-form");
+const pageSize = 12;
+const number = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+const dateTime = new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "short" });
+
+let view = "vacancies";
+let offset = 0;
+let identity = 0;
+let vacancyBeingEdited = null;
+let vacancyForApplication = null;
+let searchTimer;
+
+function el(tag, value = "", className = "") {
+  const node = document.createElement(tag);
+  node.textContent = value;
+  node.className = className;
+  return node;
+}
+
+function button(label, action, className = "") {
+  const node = el("button", label, className);
+  node.type = "button";
+  node.addEventListener("click", action);
+  return node;
+}
+
+function options(select, choices) {
+  for (const [value, label] of Object.entries(choices)) select.add(new Option(label, value));
+}
+
+options(byId("track"), tracks);
+options(vacancyForm.elements.track, tracks);
+options(byId("status-filter"), statuses);
+
+async function api(path, { method = "GET", json, csv } = {}) {
+  const headers = {};
+  let body;
+  if (json !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(json);
+  }
+  if (csv !== undefined) {
+    headers["Content-Type"] = "text/csv";
+    body = csv;
+  }
+  const response = await fetch("/api/v1" + path, { method, headers, body });
+  if (response.status === 204) return null;
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = data?.detail;
+    const message = Array.isArray(detail)
+      ? detail.map(({ loc, msg }) => loc.slice(1).join(".") + " — " + msg).join(". ")
+      : detail;
+    throw new Error(message || "Сервер вернул ошибку (" + response.status + ").");
+  }
+  return data;
+}
+
+function notify(message, error = false) {
+  const node = byId("notice");
+  node.hidden = !message;
+  node.textContent = message;
+  node.dataset.error = String(error);
+}
+
+function formError(form, message = "") {
+  const node = form.querySelector(".form-error");
+  node.hidden = !message;
+  node.textContent = message;
+}
+
+function onSubmit(form, action) {
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    formError(form);
+    const submit = form.querySelector("[type=submit]");
+    const dialog = form.closest("dialog");
+    submit.disabled = true;
+    dialog.dataset.busy = "true";
+    try {
+      await action();
+    } catch (error) {
+      formError(form, error.message);
+    } finally {
+      submit.disabled = false;
+      delete dialog.dataset.busy;
+    }
+  });
+}
+
+function salary(item) {
+  const { salary_min: low, salary_max: high, salary_currency: currency } = item;
+  if (low == null && high == null) return "Зарплата не указана";
+  let amount;
+  if (low == null) amount = "до " + number.format(high);
+  else if (high == null) amount = "от " + number.format(low);
+  else amount = number.format(low) + " – " + number.format(high);
+  return currency ? amount + " " + currency : amount;
+}
+
+function originalLink(url) {
+  try {
+    const parsed = new URL(url);
+    if (!["http:", "https:"].includes(parsed.protocol)) return null;
+    const link = el("a", "Источник ↗");
+    link.href = parsed.href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    return link;
+  } catch {
+    return null;
+  }
+}
+
+function vacancyCard(item) {
+  const card = el("article", "", "card");
+  const heading = el("div", "", "card-top");
+  heading.append(el("span", tracks[item.track], "tag"));
+  if (item.application_status) heading.append(el("span", statuses[item.application_status], "tag status"));
+
+  const details = el("div");
+  details.append(el("h2", item.title), el("p", [item.company, item.location].filter(Boolean).join(" · "), "muted"));
+  const tags = el("div", "", "tags");
+  for (const name of item.required_skills) tags.append(el("span", name, "tag"));
+  for (const name of item.preferred_skills) {
+    const tag = el("span", name, "tag secondary");
+    tag.title = "Желательный навык";
+    tags.append(tag);
+  }
+
+  const actions = el("div", "", "card-actions");
+  actions.append(button(item.application_id ? "Открыть отклик" : "Завести отклик", () => openApplication(item), "primary"));
+  actions.append(button("Изменить", () => openVacancy(item)));
+  if (!item.application_id) actions.append(button("Удалить", () => deleteVacancy(item)));
+  const link = originalLink(item.url);
+  if (link) actions.append(link);
+  card.append(heading, details, el("strong", salary(item)), tags, actions);
+  return card;
+}
+
+function renderVacancies(data) {
+  if (!data.items.length) {
+    workspace.replaceChildren(el("p", view === "applications"
+      ? "Отклики не найдены. Чтобы завести отклик, открой карточку в разделе «Вакансии»."
+      : "Вакансии не найдены. Добавь первую вручную или загрузи CSV.", "empty"));
+    return;
+  }
+  const cards = el("div", "", "card-grid");
+  cards.append(...data.items.map(vacancyCard));
+  const pagination = el("div", "", "pagination");
+  const back = button("← Назад", () => { offset -= pageSize; refresh(); });
+  const next = button("Далее →", () => { offset += pageSize; refresh(); });
+  back.disabled = offset === 0;
+  next.disabled = offset + pageSize >= data.total;
+  pagination.append(back, el("span", (offset + 1) + "–" + (offset + data.items.length) + " из " + data.total), next);
+  workspace.replaceChildren(cards, pagination);
+}
+
+function bars(title, rows) {
+  const panel = el("section", "", "panel");
+  panel.append(el("h2", title));
+  if (!rows.length) panel.append(el("p", "За этот период данных нет.", "muted"));
+  const max = Math.max(1, ...rows.map((row) => row.count));
+  for (const item of rows) {
+    const row = el("div", "", "bar-row");
+    const bar = el("progress");
+    bar.max = max;
+    bar.value = item.count;
+    bar.setAttribute("aria-label", item.description || item.label);
+    row.title = item.description || item.label;
+    row.append(el("span", item.label), bar, el("strong", number.format(item.count)));
+    panel.append(row);
+  }
+  return panel;
+}
+
+function renderAnalytics(data) {
+  const percent = (ratio) => ratio == null ? "—" : number.format(ratio * 100) + "%";
+  const stats = [
+    ["Сохранено вакансий", data.vacancies_count],
+    ["Вакансии с зарплатой", percent(data.vacancies_count ? data.salary_count / data.vacancies_count : null)],
+    ["Отправлено откликов", data.applications_count],
+    ["Получили ответ", percent(data.response_rate)],
+    ["Дошли до интервью", data.interview_count],
+    ["Получили оффер", data.offer_count],
+    ["Медиана до ответа", data.median_response_hours == null ? "—" : number.format(data.median_response_hours) + " ч"],
+  ];
+  const metrics = el("div", "", "metrics");
+  for (const [name, value] of stats) {
+    const metric = el("article", "", "metric");
+    metric.append(el("span", name), el("strong", value));
+    metrics.append(metric);
+  }
+  const panels = el("div", "", "report-panels");
+  panels.append(
+    bars("Навыки в вакансиях", data.skills.map((skill) => ({
+      label: skill.name, count: skill.mentions,
+      description: skill.name + " · обязательный в " + skill.required + ", желательный в " + skill.preferred,
+    }))),
+    bars("Текущие статусы", data.statuses.map((item) => ({ label: statuses[item.status], count: item.count }))),
+  );
+  workspace.replaceChildren(metrics, panels);
+}
+
+async function refresh() {
+  const requestId = ++identity;
+  workspace.setAttribute("aria-busy", "true");
+  const params = new URLSearchParams();
+  if (byId("track").value) params.set("track", byId("track").value);
+  let endpoint = "/vacancies";
+  if (view === "analytics") {
+    endpoint = "/analytics/overview";
+    if (byId("from-date").value) params.set("from", byId("from-date").value);
+    if (byId("to-date").value) params.set("to", byId("to-date").value);
+  } else {
+    params.set("limit", pageSize);
+    params.set("offset", offset);
+    if (byId("search").value) params.set("search", byId("search").value);
+    if (view === "applications") {
+      params.set("tracked", "true");
+      if (byId("status-filter").value) params.set("status", byId("status-filter").value);
+    }
+  }
+  try {
+    const data = await api(endpoint + "?" + params);
+    if (requestId !== identity) return;
+    if (view === "analytics") renderAnalytics(data);
+    else if (!data.items.length && data.total && offset) {
+      offset = Math.floor((data.total - 1) / pageSize) * pageSize;
+      return refresh();
+    } else renderVacancies(data);
+  } catch (error) {
+    if (requestId === identity) workspace.replaceChildren(el("p", error.message, "empty"));
+  } finally {
+    if (requestId === identity) workspace.setAttribute("aria-busy", "false");
+  }
+}
+
+function switchView(next) {
+  view = next;
+  offset = 0;
+  notify("");
+  for (const node of document.querySelectorAll("[data-view]")) {
+    const active = node.dataset.view === view;
+    node.classList.toggle("active", active);
+    if (active) node.setAttribute("aria-current", "page");
+    else node.removeAttribute("aria-current");
+  }
+  byId("page-title").textContent = views[view][0];
+  byId("page-description").textContent = views[view][1];
+  byId("search-group").hidden = view === "analytics";
+  byId("status-group").hidden = view !== "applications";
+  for (const node of document.querySelectorAll(".period")) node.hidden = view !== "analytics";
+  workspace.replaceChildren(el("p", "Загрузка…", "empty"));
+  refresh();
+}
+
+function inputDate(date) {
+  const local = new Date(date);
+  const shifted = new Date(local.getTime() - local.getTimezoneOffset() * 60000);
+  return shifted.toISOString().slice(0, 16);
+}
+
+function openVacancy(item = null) {
+  vacancyBeingEdited = item;
+  vacancyForm.reset();
+  formError(vacancyForm);
+  byId("vacancy-title").textContent = item ? "Изменить вакансию" : "Новая вакансия";
+  if (item) {
+    for (const input of vacancyForm.elements) {
+      if (!(input.name in item) || item[input.name] == null) continue;
+      const value = item[input.name];
+      input.value = Array.isArray(value) ? value.join("; ") : value;
+    }
+    vacancyForm.elements.posted_at.value = item.posted_at ? inputDate(item.posted_at) : "";
+  }
+  byId("vacancy-dialog").showModal();
+}
+
+onSubmit(vacancyForm, async () => {
+  const body = Object.fromEntries(new FormData(vacancyForm));
+  body.posted_at = body.posted_at ? new Date(body.posted_at).toISOString() : null;
+  const item = vacancyBeingEdited;
+  if (item) {
+    body.source = item.source;
+    body.external_id = item.external_id;
+  }
+  await api(item ? "/vacancies/" + item.id : "/vacancies", { method: item ? "PUT" : "POST", json: body });
+  byId("vacancy-dialog").close();
+  notify(item ? "Изменения сохранены." : "Вакансия добавлена.");
+  refresh();
+});
+
+async function deleteVacancy(item) {
+  if (!window.confirm("Удалить вакансию «" + item.title + "»?")) return;
+  try {
+    await api("/vacancies/" + item.id, { method: "DELETE" });
+    notify("Вакансия удалена.");
+    refresh();
+  } catch (error) {
+    notify(error.message, true);
+  }
+}
+
+async function openApplication(item) {
+  vacancyForApplication = item;
+  applicationForm.reset();
+  formError(applicationForm);
+  const history = byId("history");
+  const fields = byId("transition-fields");
+  const submit = applicationForm.querySelector("[type=submit]");
+  byId("application-title").textContent = item.title;
+  byId("transition-label").hidden = !item.application_id;
+  fields.hidden = Boolean(item.application_id);
+  submit.hidden = Boolean(item.application_id);
+  history.replaceChildren(el("p", item.application_id ? "Загрузка истории…" : "Первый статус — «Сохранён».", "muted"));
+  const dialog = byId("application-dialog");
+  dialog.showModal();
+  if (!item.application_id) return;
+  const request = Symbol();
+  dialog.historyRequest = request;
+  try {
+    const data = await api("/applications/" + item.application_id);
+    if (!dialog.open || dialog.historyRequest !== request || vacancyForApplication !== item) return;
+    const events = el("ul", "", "events");
+    for (const event of data.events) {
+      const row = el("li");
+      row.append(el("strong", statuses[event.to_status]), el("small", " · " + dateTime.format(new Date(event.changed_at))));
+      if (event.note) row.append(el("p", event.note));
+      events.append(row);
+    }
+    history.replaceChildren(el("h3", "История этапов"), events);
+    const select = applicationForm.elements.status;
+    select.replaceChildren();
+    for (const state of data.allowed_statuses) select.add(new Option(statuses[state], state));
+    fields.hidden = !data.allowed_statuses.length;
+    submit.hidden = fields.hidden;
+  } catch (error) {
+    if (dialog.open && dialog.historyRequest === request) history.replaceChildren(el("p", error.message, "form-error"));
+  }
+}
+
+onSubmit(applicationForm, async () => {
+  const item = vacancyForApplication;
+  const note = applicationForm.elements.note.value.trim() || null;
+  if (item.application_id) {
+    await api("/applications/" + item.application_id + "/status",
+      { method: "PATCH", json: { status: applicationForm.elements.status.value, note } });
+  } else {
+    await api("/applications", { method: "POST", json: { vacancy_id: item.id, note } });
+  }
+  byId("application-dialog").close();
+  notify(item.application_id ? "Статус обновлён." : "Отклик создан.");
+  refresh();
+});
+
+onSubmit(importForm, async () => {
+  const file = importForm.elements.file.files[0];
+  const result = await api("/import", { method: "POST", csv: file });
+  const content = byId("import-result");
+  content.replaceChildren(el("p", "Добавлено: " + result.created + " · Пропущено: " + result.skipped + " · Ошибок: " + result.errors.length));
+  if (result.errors.length) {
+    const list = el("ul");
+    for (const [row, message] of result.errors) list.append(el("li", "Строка " + row + " — " + message));
+    content.append(list);
+  }
+  refresh();
+});
+
+for (const node of document.querySelectorAll("[data-view]")) {
+  node.addEventListener("click", () => switchView(node.dataset.view));
+}
+for (const node of document.querySelectorAll("[data-close]")) {
+  node.addEventListener("click", () => {
+    const dialog = node.closest("dialog");
+    if (!dialog.dataset.busy) dialog.close();
+  });
+}
+for (const dialog of document.querySelectorAll("dialog")) {
+  dialog.addEventListener("cancel", (event) => {
+    if (dialog.dataset.busy) event.preventDefault();
+  });
+}
+byId("add-vacancy").addEventListener("click", () => openVacancy());
+byId("open-import").addEventListener("click", () => {
+  importForm.reset();
+  formError(importForm);
+  byId("import-result").replaceChildren();
+  byId("import-dialog").showModal();
+});
+byId("search").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => { offset = 0; refresh(); }, 230);
+});
+for (const id of ["track", "status-filter", "from-date", "to-date"]) {
+  byId(id).addEventListener("change", () => { offset = 0; refresh(); });
+}
+refresh();
