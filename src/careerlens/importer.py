@@ -188,20 +188,24 @@ def insert_vacancy(conn: psycopg.Connection, vacancy: VacancyRow) -> bool:
             return False
 
         vacancy_id = inserted[0]
-        requirements = {name: "required" for name in vacancy.required_skills}
-        for name in vacancy.preferred_skills:
-            requirements.setdefault(name, "preferred")
-
-        for name, requirement in requirements.items():
-            skill_id = add_skill(conn, name)
-            conn.execute(
-                """
-                INSERT INTO vacancy_skills (vacancy_id, skill_id, requirement)
-                VALUES (%s, %s, %s)
-                """,
-                (vacancy_id, skill_id, requirement),
-            )
+        add_vacancy_skills(conn, vacancy_id, vacancy)
     return True
+
+
+def add_vacancy_skills(conn: psycopg.Connection, vacancy_id, vacancy: VacancyRow) -> None:
+    requirements = dict.fromkeys(vacancy.required_skills, "required")
+    for name in vacancy.preferred_skills:
+        requirements.setdefault(name, "preferred")
+
+    for name in sorted(requirements):
+        skill_id = add_skill(conn, name)
+        conn.execute(
+            """
+            INSERT INTO vacancy_skills (vacancy_id, skill_id, requirement)
+            VALUES (%s, %s, %s)
+            """,
+            (vacancy_id, skill_id, requirements[name]),
+        )
 
 
 def connect() -> psycopg.Connection:
