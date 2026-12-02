@@ -6,6 +6,7 @@ import csv
 import logging
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from typing import Annotated, Literal
@@ -16,7 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
-from psycopg import OperationalError, errors
+from psycopg import Connection, OperationalError, errors
 from psycopg.rows import dict_row
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -106,6 +107,96 @@ class StatusInput(NoteInput):
     status: Status
 
 
+class Health(BaseModel):
+    status: Literal["ok"]
+    database: Literal["ok"]
+
+
+class VacancyOut(BaseModel):
+    id: UUID
+    title: str
+    company: str
+    url: str
+    track: Track
+    source: str
+    external_id: str | None
+    location: str | None
+    description: str | None
+    posted_at: datetime | None
+    salary_min: Decimal | None
+    salary_max: Decimal | None
+    salary_currency: str | None
+    created_at: datetime
+    updated_at: datetime
+    application_id: UUID | None
+    application_status: Status | None
+    applied_at: datetime | None
+    required_skills: list[str]
+    preferred_skills: list[str]
+
+
+class VacancyPage(BaseModel):
+    items: list[VacancyOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class ApplicationOut(BaseModel):
+    id: UUID
+    vacancy_id: UUID
+    status: Status
+    applied_at: datetime | None
+    note: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ApplicationEvent(BaseModel):
+    id: int
+    application_id: UUID
+    from_status: Status | None
+    to_status: Status
+    changed_at: datetime
+    note: str | None
+
+
+class ApplicationHistory(ApplicationOut):
+    events: list[ApplicationEvent]
+    allowed_statuses: list[Status]
+
+
+class ImportResult(BaseModel):
+    created: int
+    skipped: int
+    errors: list[tuple[int, str]]
+
+
+class SkillCount(BaseModel):
+    name: str
+    mentions: int
+    required: int
+    preferred: int
+
+
+class StatusCount(BaseModel):
+    status: Status
+    count: int
+
+
+class AnalyticsOverview(BaseModel):
+    vacancies_count: int
+    salary_count: int
+    applications_count: int
+    responses_count: int
+    interview_count: int
+    offer_count: int
+    response_rate: float | None
+    median_response_hours: float | None
+    skills: list[SkillCount]
+    statuses: list[StatusCount]
+
+
 @app.middleware("http")
 async def same_origin_writes(request: Request, call_next):
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
@@ -144,7 +235,7 @@ def select(conn, sql, params=()):
     return conn.cursor(row_factory=dict_row).execute(sql, params)
 
 
-DB = Annotated[object, Depends(database)]
+DB = Annotated[Connection, Depends(database)]
 PREFIX = "/api/v1"
 
 
@@ -153,13 +244,13 @@ def homepage():
     return FileResponse(WEB / "index.html")
 
 
-@app.get(PREFIX + "/health")
+@app.get(PREFIX + "/health", response_model=Health)
 def health(conn: DB):
     conn.execute("SELECT id FROM vacancies LIMIT 0")
     return {"status": "ok", "database": "ok"}
 
 
-@app.get(PREFIX + "/vacancies")
+@app.get(PREFIX + "/vacancies", response_model=VacancyPage)
 def list_vacancies(conn: DB, track: Track | None = None, search: str = Query("", max_length=100),
                    limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
                    tracked: bool = False, status: Status | None = None):
@@ -180,7 +271,7 @@ def vacancy_details(conn, vacancy_id):
     return row
 
 
-@app.post(PREFIX + "/vacancies", status_code=201)
+@app.post(PREFIX + "/vacancies", status_code=201, response_model=VacancyOut)
 def create_vacancy(payload: VacancyInput, conn: DB):
     vacancy = payload.to_row()
     with conn.transaction():
@@ -190,7 +281,7 @@ def create_vacancy(payload: VacancyInput, conn: DB):
         return vacancy_details(conn, vacancy_id)
 
 
-@app.put(PREFIX + "/vacancies/{vacancy_id}")
+@app.put(PREFIX + "/vacancies/{vacancy_id}", response_model=VacancyOut)
 def edit_vacancy(vacancy_id: UUID, payload: VacancyInput, conn: DB):
     vacancy = payload.to_row()
     try:
@@ -223,7 +314,7 @@ def delete_vacancy(vacancy_id: UUID, conn: DB):
     return Response(status_code=204)
 
 
-@app.post(PREFIX + "/applications", status_code=201)
+@app.post(PREFIX + "/applications", status_code=201, response_model=ApplicationOut)
 def create_application(payload: ApplicationInput, conn: DB):
     try:
         with conn.transaction():
@@ -242,7 +333,7 @@ def create_application(payload: ApplicationInput, conn: DB):
         raise HTTPException(409, "Отклик для этой вакансии уже есть.") from exc
 
 
-@app.get(PREFIX + "/applications/{application_id}")
+@app.get(PREFIX + "/applications/{application_id}", response_model=ApplicationHistory)
 def application_history(application_id: UUID, conn: DB):
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -254,7 +345,7 @@ def application_history(application_id: UUID, conn: DB):
         return {**item, "events": events, "allowed_statuses": TRANSITIONS[item["status"]]}
 
 
-@app.patch(PREFIX + "/applications/{application_id}/status")
+@app.patch(PREFIX + "/applications/{application_id}/status", response_model=ApplicationOut)
 def change_status(application_id: UUID, payload: StatusInput, conn: DB):
     with conn.transaction():
         row = conn.execute("SELECT status FROM applications WHERE id = %s FOR UPDATE", (application_id,)).fetchone()
@@ -265,8 +356,8 @@ def change_status(application_id: UUID, payload: StatusInput, conn: DB):
             raise HTTPException(422, "Этот переход между статусами недоступен.")
         changed_at = conn.execute("SELECT clock_timestamp()").fetchone()[0]
         updated = select(
-            conn, """UPDATE applications SET status=%(status)s, updated_at=%(changed_at)s,
-                          applied_at=CASE WHEN %(status)s='applied' THEN %(changed_at)s ELSE applied_at END
+            conn, """UPDATE applications SET status=%(status)s::application_status, updated_at=%(changed_at)s,
+                          applied_at=CASE WHEN %(status)s::application_status='applied' THEN %(changed_at)s ELSE applied_at END
                      WHERE id=%(id)s RETURNING *""",
             dict(status=payload.status, id=application_id, changed_at=changed_at),
         ).fetchone()
@@ -282,7 +373,9 @@ def read_import(raw: bytes):
         return asdict(import_rows(StringIO(raw.decode("utf-8-sig"), newline=""), conn))
 
 
-@app.post(PREFIX + "/import")
+@app.post(PREFIX + "/import", response_model=ImportResult, openapi_extra={
+    "requestBody": {"required": True, "content": {"text/csv": {"schema": {"type": "string"}}}},
+})
 async def upload_csv(request: Request):
     data = bytearray()
     async for chunk in request.stream():
@@ -295,7 +388,7 @@ async def upload_csv(request: Request):
         raise HTTPException(422, str(exc)) from exc
 
 
-@app.get(PREFIX + "/analytics/overview")
+@app.get(PREFIX + "/analytics/overview", response_model=AnalyticsOverview)
 def overview(conn: DB, track: Track | None = None,
              from_date: date | None = Query(None, alias="from"), to_date: date | None = Query(None, alias="to")):
     first = from_date or date(1, 1, 1)

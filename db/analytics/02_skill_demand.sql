@@ -2,7 +2,7 @@
 -- Set track to NULL to include all directions.
 WITH filters AS (
     SELECT
-        DATE '2026-01-01' AS from_date,
+        CURRENT_DATE - 30 AS from_date,
         CURRENT_DATE AS to_date,
         'system_analyst'::career_track AS track
 ),

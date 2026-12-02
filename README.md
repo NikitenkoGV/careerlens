@@ -30,15 +30,10 @@ docker compose up -d --build
 
 Чтобы заполнить приложение вымышленными вакансиями и историей откликов, выполни команды из корня репозитория:
 
-```powershell
+```text
 docker compose exec app careerlens-import data/vacancies.sample.csv
-Get-Content -Raw data/demo-applications.sql | docker compose exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
-```
-
-В Bash для второй команды используй:
-
-```bash
-docker compose exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < data/demo-applications.sql
+docker compose cp data/demo-applications.sql db:/tmp/careerlens-demo.sql
+docker compose exec db sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /tmp/careerlens-demo.sql'
 ```
 
 Повтор команды сохраняет существующие вакансии и отклики. Попробуй раздел «Аналитика», выбери направление и посмотри, как изменятся навыки и показатели отклика.
