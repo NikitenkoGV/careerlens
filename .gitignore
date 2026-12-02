@@ -5,3 +5,7 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
+*.egg-info/
+*.dump
+data/*.csv
+!data/vacancies.sample.csv
