@@ -1,3 +1,5 @@
+import { skillGroups } from "./skills.js";
+
 const tracks = {
   system_analyst: "Системный аналитик",
   data_analyst: "Аналитик данных",
@@ -133,6 +135,41 @@ function originalLink(url) {
   }
 }
 
+const catalog = Object.values(skillGroups).flat().sort((a, b) => a.localeCompare(b, "ru"));
+for (const name of catalog) byId("catalog-names").append(new Option(name));
+options(byId("skill-category"), Object.fromEntries(Object.keys(skillGroups).map((name) => [name, name])));
+byId("catalog-title").textContent = "Каталог навыков · " + catalog.length;
+
+function showSkillPicks() {
+  const category = byId("skill-category").value;
+  const query = byId("skill-search").value.trim().toLowerCase();
+  const matches = (skillGroups[category] || catalog).filter((name) => name.toLowerCase().includes(query));
+  const picks = byId("skill-picks");
+  picks.replaceChildren();
+  byId("skill-feedback").textContent = matches.length > 30
+    ? "Показано 30 из " + matches.length + ". Уточни поиск или выбери категорию."
+    : matches.length ? "" : "Совпадений нет. Свой навык можно вписать в поле выше.";
+  for (const name of matches.slice(0, 30)) {
+    picks.append(button("+ " + name, () => {
+      const field = vacancyForm.elements[byId("skill-target").value];
+      const values = field.value.split(";").map((value) => value.trim()).filter(Boolean);
+      if (values.some((value) => value.toLowerCase() === name.toLowerCase())) {
+        byId("skill-feedback").textContent = "Уже добавлено: " + name;
+        return;
+      }
+      field.value = [...values, name].join("; ");
+      byId("skill-feedback").textContent = "Добавлено: " + name;
+    }, "tag"));
+  }
+}
+
+function filterBySkill(name) {
+  byId("skill-filter").value = name;
+  offset = 0;
+  if (view === "analytics") switchView("vacancies");
+  else refresh();
+}
+
 function vacancyCard(item) {
   const card = el("article", "", "card");
   const heading = el("div", "", "card-top");
@@ -142,9 +179,9 @@ function vacancyCard(item) {
   const details = el("div");
   details.append(el("h2", item.title), el("p", [item.company, item.location].filter(Boolean).join(" · "), "muted"));
   const tags = el("div", "", "tags");
-  for (const name of item.required_skills) tags.append(el("span", name, "tag"));
+  for (const name of item.required_skills) tags.append(button(name, () => filterBySkill(name), "tag"));
   for (const name of item.preferred_skills) {
-    const tag = el("span", name, "tag secondary");
+    const tag = button(name, () => filterBySkill(name), "tag secondary");
     tag.title = "Желательный навык";
     tags.append(tag);
   }
@@ -195,6 +232,57 @@ function bars(title, rows) {
   return panel;
 }
 
+function activityChart(points) {
+  const panel = el("section", "", "panel activity");
+  panel.append(el("h2", "Активность поиска"));
+  if (!points.length) return panel;
+  const date = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", timeZone: "UTC" });
+  const short = (day) => date.format(new Date(day));
+  panel.append(el("p", points[0].start + " — " + points.at(-1).end + " · UTC", "muted"));
+  const legend = el("p", "", "chart-legend");
+  legend.append(el("span", "Добавлено вакансий", "chart-key saved"), el("span", "Отправлено откликов", "chart-key sent"));
+  panel.append(legend);
+  if (!points.some((point) => point.vacancies || point.applications)) {
+    panel.append(el("p", "За этот период вакансий и отправленных откликов нет.", "muted"));
+    return panel;
+  }
+  const max = Math.max(1, ...points.flatMap(({ vacancies, applications }) => [vacancies, applications]));
+  const scroll = el("div", "", "chart-scroll");
+  const plot = el("div", "", "chart-plot");
+  plot.style.setProperty("--columns", points.length);
+  plot.setAttribute("aria-hidden", "true");
+  for (const point of points) {
+    const group = el("div", "", "chart-group");
+    const bars = el("div", "", "chart-bars");
+    group.title = point.start + (point.start === point.end ? "" : " — " + point.end)
+      + " · вакансии: " + point.vacancies + " · отклики: " + point.applications;
+    for (const [kind, value] of [["saved", point.vacancies], ["sent", point.applications]]) {
+      const column = el("span", "", "chart-column " + kind);
+      column.style.height = (value / max * 100) + "%";
+      bars.append(column);
+    }
+    group.append(bars, el("small", short(point.start)));
+    plot.append(group);
+  }
+  scroll.append(plot);
+  panel.append(scroll);
+
+  const details = el("details");
+  const table = el("table", "", "activity-table");
+  const head = table.createTHead().insertRow();
+  for (const label of ["Период", "Вакансии", "Отклики"]) head.append(el("th", label));
+  const body = table.createTBody();
+  for (const point of points) {
+    const row = body.insertRow();
+    row.insertCell().textContent = point.start === point.end ? point.start : point.start + " — " + point.end;
+    row.insertCell().textContent = point.vacancies;
+    row.insertCell().textContent = point.applications;
+  }
+  details.append(el("summary", "Показать значения"), table);
+  panel.append(details);
+  return panel;
+}
+
 function renderAnalytics(data) {
   const percent = (ratio) => ratio == null ? "—" : number.format(ratio * 100) + "%";
   const stats = [
@@ -220,7 +308,7 @@ function renderAnalytics(data) {
     }))),
     bars("Текущие статусы", data.statuses.map((item) => ({ label: statuses[item.status], count: item.count }))),
   );
-  workspace.replaceChildren(metrics, panels);
+  workspace.replaceChildren(metrics, activityChart(data.activity), panels);
 }
 
 async function refresh() {
@@ -234,6 +322,9 @@ async function refresh() {
     if (byId("from-date").value) params.set("from", byId("from-date").value);
     if (byId("to-date").value) params.set("to", byId("to-date").value);
   } else {
+    if (byId("skill-filter").value.trim()) params.set("skill", byId("skill-filter").value.trim());
+    if (byId("has-salary").checked) params.set("has_salary", "true");
+    params.set("sort", byId("sort").value);
     params.set("limit", pageSize);
     params.set("offset", offset);
     if (byId("search").value) params.set("search", byId("search").value);
@@ -272,6 +363,7 @@ function switchView(next) {
   byId("search-group").hidden = view === "analytics";
   byId("status-group").hidden = view !== "applications";
   for (const node of document.querySelectorAll(".period")) node.hidden = view !== "analytics";
+  for (const node of document.querySelectorAll(".list-filter")) node.hidden = view === "analytics";
   workspace.replaceChildren(el("p", "Загрузка…", "empty"));
   refresh();
 }
@@ -285,6 +377,7 @@ function inputDate(date) {
 function openVacancy(item = null) {
   vacancyBeingEdited = item;
   vacancyForm.reset();
+  showSkillPicks();
   formError(vacancyForm);
   byId("vacancy-title").textContent = item ? "Изменить вакансию" : "Новая вакансия";
   if (item) {
@@ -413,7 +506,33 @@ byId("search").addEventListener("input", () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => { offset = 0; refresh(); }, 230);
 });
-for (const id of ["track", "status-filter", "from-date", "to-date"]) {
+byId("skill-search").addEventListener("input", showSkillPicks);
+byId("skill-category").addEventListener("change", showSkillPicks);
+byId("period-preset").addEventListener("change", (event) => {
+  const preset = event.target.value;
+  if (preset === "custom") {
+    byId("from-date").focus();
+    return;
+  }
+  const today = new Date();
+  const first = new Date(today);
+  first.setUTCDate(first.getUTCDate() - Number(preset) + 1);
+  byId("from-date").value = preset === "all" ? "" : first.toISOString().slice(0, 10);
+  byId("to-date").value = preset === "all" ? "" : today.toISOString().slice(0, 10);
+  refresh();
+});
+for (const id of ["from-date", "to-date"]) {
+  byId(id).addEventListener("change", () => { byId("period-preset").value = "custom"; });
+}
+byId("reset-filters").addEventListener("click", () => {
+  for (const id of ["search", "track", "status-filter", "skill-filter", "from-date", "to-date"]) byId(id).value = "";
+  byId("sort").value = "recent";
+  byId("period-preset").value = "all";
+  byId("has-salary").checked = false;
+  offset = 0;
+  refresh();
+});
+for (const id of ["track", "status-filter", "from-date", "to-date", "sort", "has-salary", "skill-filter"]) {
   byId(id).addEventListener("change", () => { offset = 0; refresh(); });
 }
 refresh();

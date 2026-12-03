@@ -22,3 +22,6 @@ curl -X POST http://localhost:8000/api/v1/vacancies \
   -H 'Content-Type: application/json' \
   -d '{"title":"Junior Analyst","company":"Example Systems","url":"https://jobs.example.invalid/new","track":"system_analyst","required_skills":["SQL","BPMN"]}'
 ```
+
+
+Для `GET /vacancies` параметр `skill` фильтрует вакансии по точному названию навыка без учёта регистра. `has_salary=true` оставляет вакансии с указанной зарплатой. `sort` принимает `recent`, `oldest` или `company`. В ответе `GET /analytics/overview` поле `activity` содержит даты интервалов и количество добавленных вакансий и отправленных откликов.

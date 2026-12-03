@@ -29,7 +29,7 @@ load_dotenv(Path.cwd() / ".env")
 WEB = Path(__file__).with_name("web")
 MAX_CSV_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CareerLens", version="1.0.0", docs_url="/docs")
+app = FastAPI(title="CareerLens", version="1.1.0", docs_url="/docs")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
 app.mount("/assets", StaticFiles(directory=WEB), name="assets")
 
@@ -58,6 +58,11 @@ VACANCY_FILTER = """
 WHERE (%(track)s::career_track IS NULL OR v.track = %(track)s)
   AND (NOT %(tracked)s OR a.id IS NOT NULL)
   AND (%(status)s::application_status IS NULL OR a.status = %(status)s)
+  AND (NOT %(has_salary)s OR v.salary_min IS NOT NULL OR v.salary_max IS NOT NULL)
+  AND (%(skill)s = '' OR EXISTS (
+      SELECT 1 FROM vacancy_skills vs JOIN skills s ON s.id = vs.skill_id
+      WHERE vs.vacancy_id = v.id AND s.name = lower(%(skill)s)
+  ))
   AND (strpos(lower(v.title), lower(%(search)s)) > 0
        OR strpos(lower(v.company), lower(%(search)s)) > 0
        OR strpos(lower(coalesce(v.location, '')), lower(%(search)s)) > 0)
@@ -184,6 +189,13 @@ class StatusCount(BaseModel):
     count: int
 
 
+class ActivityPoint(BaseModel):
+    start: date
+    end: date
+    vacancies: int
+    applications: int
+
+
 class AnalyticsOverview(BaseModel):
     vacancies_count: int
     salary_count: int
@@ -195,6 +207,7 @@ class AnalyticsOverview(BaseModel):
     median_response_hours: float | None
     skills: list[SkillCount]
     statuses: list[StatusCount]
+    activity: list[ActivityPoint]
 
 
 @app.middleware("http")
@@ -253,10 +266,14 @@ def health(conn: DB):
 @app.get(PREFIX + "/vacancies", response_model=VacancyPage)
 def list_vacancies(conn: DB, track: Track | None = None, search: str = Query("", max_length=100),
                    limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
-                   tracked: bool = False, status: Status | None = None):
-    params = dict(track=track, search=search.strip(), limit=limit, offset=offset, tracked=tracked, status=status)
+                   tracked: bool = False, status: Status | None = None,
+                   skill: str = Query("", max_length=100), has_salary: bool = False,
+                   sort: Literal["recent", "oldest", "company"] = "recent"):
+    params = dict(track=track, search=search.strip(), limit=limit, offset=offset, tracked=tracked, status=status,
+                  skill=skill.strip(), has_salary=has_salary)
     count_sql = "SELECT count(*) FROM vacancies v LEFT JOIN applications a ON a.vacancy_id = v.id " + VACANCY_FILTER
-    listing_sql = VACANCY_DETAILS + VACANCY_FILTER + " ORDER BY v.created_at DESC, v.id LIMIT %(limit)s OFFSET %(offset)s"
+    order = {"recent": "v.created_at DESC", "oldest": "v.created_at", "company": "lower(v.company)"}[sort]
+    listing_sql = VACANCY_DETAILS + VACANCY_FILTER + f" ORDER BY {order}, v.id LIMIT %(limit)s OFFSET %(offset)s"
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         total = conn.execute(count_sql, params).fetchone()[0]
@@ -397,13 +414,18 @@ def overview(conn: DB, track: Track | None = None,
         raise HTTPException(422, "Укажите допустимый диапазон дат.")
     params = dict(track=track, start=datetime.combine(first, time.min, timezone.utc),
                   end=datetime.combine(last + timedelta(days=1), time.min, timezone.utc))
+    chart_day = from_date or date.fromordinal(max(1, last.toordinal() - 29))
+    days = (last - chart_day).days + 1
+    params.update(chart_day=chart_day, last=last, step=(days + 29) // 30,
+                  chart_start=datetime.combine(chart_day, time.min, timezone.utc))
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         counts = select(conn, reports.COUNTS, params).fetchone()
         vacancies = select(conn, reports.VACANCY_COUNTS, params).fetchone()
         skills = select(conn, reports.SKILLS, params).fetchall()
         statuses = select(conn, reports.CURRENT_STATUSES, params).fetchall()
-    return {**counts, **vacancies, "skills": skills, "statuses": statuses}
+        activity = select(conn, reports.ACTIVITY, params).fetchall()
+    return {**counts, **vacancies, "skills": skills, "statuses": statuses, "activity": activity}
 
 
 @app.get(PREFIX + "/import/template", include_in_schema=False)

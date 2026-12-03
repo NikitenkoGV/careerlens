@@ -40,8 +40,18 @@
       <label id="status-group" hidden>Статус
         <select id="status-filter"><option value="">Все статусы</option></select>
       </label>
+      <label class="list-filter">Навык <input id="skill-filter" type="search" maxlength="100" placeholder="Например, SQL" list="catalog-names"></label>
+      <datalist id="catalog-names"></datalist>
+      <label class="list-filter">Сортировка
+        <select id="sort"><option value="recent">Сначала новые</option><option value="oldest">Сначала старые</option><option value="company">По компании</option></select>
+      </label>
+      <label class="list-filter check"><input id="has-salary" type="checkbox"> С зарплатой</label>
+      <label class="period" hidden>Период
+        <select id="period-preset"><option value="all">За всё время</option><option value="7">7 дней</option><option value="30">30 дней</option><option value="90">90 дней</option><option value="custom">Свой период</option></select>
+      </label>
       <label class="period" hidden>С <input type="date" id="from-date"></label>
       <label class="period" hidden>По <input type="date" id="to-date"></label>
+      <button id="reset-filters" type="button">Сбросить</button>
     </div>
 
     <section id="workspace" aria-busy="true">
@@ -65,6 +75,18 @@
         <label class="wide">Обязательные навыки<input name="required_skills" placeholder="SQL; PostgreSQL; BPMN"></label>
         <label class="wide">Желательные навыки<input name="preferred_skills" placeholder="Python; Docker"></label>
       </div>
+      <details class="skill-picker">
+        <summary id="catalog-title">Каталог навыков</summary>
+        <div class="fields">
+          <label>Добавить в
+            <select id="skill-target"><option value="required_skills">Обязательные</option><option value="preferred_skills">Желательные</option></select>
+          </label>
+          <label>Категория <select id="skill-category"><option value="">Все категории</option></select></label>
+          <label class="wide">Поиск по каталогу <input id="skill-search" type="search" placeholder="Например, BPMN"></label>
+        </div>
+        <p id="skill-feedback" role="status" class="muted"></p>
+        <div id="skill-picks" class="tags"></div>
+      </details>
       <p class="form-error" role="alert" hidden></p>
       <div class="dialog-actions"><button type="button" data-close>Отмена</button><button type="submit" class="primary">Сохранить</button></div>
     </form>
