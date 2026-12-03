@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
-from psycopg import Connection, OperationalError, errors
+from psycopg import Connection, OperationalError, errors, sql
 from psycopg.rows import dict_row
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -29,7 +29,7 @@ load_dotenv(Path.cwd() / ".env")
 WEB = Path(__file__).with_name("web")
 MAX_CSV_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CareerLens", version="1.1.0", docs_url="/docs")
+app = FastAPI(title="CareerLens", version="1.2.0", docs_url="/docs")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
 app.mount("/assets", StaticFiles(directory=WEB), name="assets")
 
@@ -56,6 +56,8 @@ FROM vacancies v LEFT JOIN applications a ON a.vacancy_id = v.id
 """
 VACANCY_FILTER = """
 WHERE (%(track)s::career_track IS NULL OR v.track = %(track)s)
+  AND (NOT %(favorite)s OR v.favorite)
+  AND (%(archive)s = 'all' OR (v.archived_at IS NOT NULL) = (%(archive)s = 'archived'))
   AND (NOT %(tracked)s OR a.id IS NOT NULL)
   AND (%(status)s::application_status IS NULL OR a.status = %(status)s)
   AND (NOT %(has_salary)s OR v.salary_min IS NOT NULL OR v.salary_max IS NOT NULL)
@@ -65,11 +67,31 @@ WHERE (%(track)s::career_track IS NULL OR v.track = %(track)s)
   ))
   AND (strpos(lower(v.title), lower(%(search)s)) > 0
        OR strpos(lower(v.company), lower(%(search)s)) > 0
-       OR strpos(lower(coalesce(v.location, '')), lower(%(search)s)) > 0)
+       OR strpos(lower(coalesce(v.location, '')), lower(%(search)s)) > 0
+       OR strpos(lower(coalesce(v.description, '')), lower(%(search)s)) > 0)
 """
 
 
-class VacancyInput(BaseModel):
+class VacancyExtras(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    description: str | None = Field(default=None, max_length=20000)
+    personal_note: str | None = Field(default=None, max_length=5000)
+    work_format: Literal["remote", "hybrid", "onsite"] | None = None
+    employment_type: str | None = Field(default=None, max_length=60)
+    seniority: str | None = Field(default=None, max_length=60)
+    closing_date: date | None = None
+    tags: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(
+        default_factory=list, max_length=20
+    )
+
+
+class VacancyFlags(BaseModel):
+    favorite: bool | None = None
+    archived: bool | None = None
+
+
+class VacancyInput(VacancyExtras):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     title: str = Field(min_length=1, max_length=200)
@@ -127,6 +149,14 @@ class VacancyOut(BaseModel):
     external_id: str | None
     location: str | None
     description: str | None
+    personal_note: str | None
+    work_format: str | None
+    employment_type: str | None
+    seniority: str | None
+    closing_date: date | None
+    tags: list[str]
+    favorite: bool
+    archived_at: datetime | None
     posted_at: datetime | None
     salary_min: Decimal | None
     salary_max: Decimal | None
@@ -268,9 +298,10 @@ def list_vacancies(conn: DB, track: Track | None = None, search: str = Query("",
                    limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
                    tracked: bool = False, status: Status | None = None,
                    skill: str = Query("", max_length=100), has_salary: bool = False,
-                   sort: Literal["recent", "oldest", "company"] = "recent"):
+                   sort: Literal["recent", "oldest", "company"] = "recent",
+                   favorite: bool = False, archive: Literal["active", "archived", "all"] = "all"):
     params = dict(track=track, search=search.strip(), limit=limit, offset=offset, tracked=tracked, status=status,
-                  skill=skill.strip(), has_salary=has_salary)
+                  skill=skill.strip(), has_salary=has_salary, favorite=favorite, archive=archive)
     count_sql = "SELECT count(*) FROM vacancies v LEFT JOIN applications a ON a.vacancy_id = v.id " + VACANCY_FILTER
     order = {"recent": "v.created_at DESC", "oldest": "v.created_at", "company": "lower(v.company)"}[sort]
     listing_sql = VACANCY_DETAILS + VACANCY_FILTER + f" ORDER BY {order}, v.id LIMIT %(limit)s OFFSET %(offset)s"
@@ -288,13 +319,60 @@ def vacancy_details(conn, vacancy_id):
     return row
 
 
+@app.get(PREFIX + "/vacancies/{vacancy_id}", response_model=VacancyOut)
+def get_vacancy(vacancy_id: UUID, conn: DB):
+    return vacancy_details(conn, vacancy_id)
+
+
+@app.patch(PREFIX + "/vacancies/{vacancy_id}/flags", response_model=VacancyOut)
+def update_vacancy_flags(vacancy_id: UUID, payload: VacancyFlags, conn: DB):
+    with conn.transaction():
+        updated = conn.execute(
+            """UPDATE vacancies
+               SET favorite = coalesce(%(favorite)s, favorite),
+                   archived_at = CASE WHEN %(archived)s::boolean IS NULL THEN archived_at
+                                      WHEN %(archived)s THEN coalesce(archived_at, now()) END,
+                   updated_at = now()
+               WHERE id = %(id)s RETURNING id""",
+            {**payload.model_dump(), "id": vacancy_id},
+        ).fetchone()
+        if updated is None:
+            raise HTTPException(404, "Вакансия не найдена.")
+        return vacancy_details(conn, vacancy_id)
+
+
+def save_vacancy_extras(conn, vacancy_id, payload: VacancyInput):
+    fields = payload.model_dump(include=set(VacancyExtras.model_fields), exclude_unset=True)
+    if "tags" in fields:
+        fields["tags"] = list(dict.fromkeys(tag.lower() for tag in fields["tags"]))
+    if fields:
+        assignments = sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(key)) for key in fields)
+        conn.execute(sql.SQL("UPDATE vacancies SET {} WHERE id = %s").format(assignments),
+                     (*fields.values(), vacancy_id))
+
+
+def duplicate_vacancy(conn, vacancy, exclude=None):
+    row = conn.execute(
+        """SELECT id FROM vacancies
+           WHERE (url = %(url)s OR (source = %(source)s AND external_id = %(external_id)s))
+             AND (%(exclude)s::uuid IS NULL OR id <> %(exclude)s::uuid)
+           ORDER BY (url = %(url)s) DESC LIMIT 1""",
+        dict(url=vacancy.url, source=vacancy.source, external_id=vacancy.external_id, exclude=exclude),
+    ).fetchone()
+    return HTTPException(409, {
+        "message": "Вакансия с этой ссылкой или внешним ID уже есть.",
+        "vacancy_id": str(row[0]) if row else None,
+    })
+
+
 @app.post(PREFIX + "/vacancies", status_code=201, response_model=VacancyOut)
 def create_vacancy(payload: VacancyInput, conn: DB):
     vacancy = payload.to_row()
     with conn.transaction():
         if not insert_vacancy(conn, vacancy):
-            raise HTTPException(409, "Вакансия с этой ссылкой или внешним ID уже есть.")
+            raise duplicate_vacancy(conn, vacancy)
         vacancy_id = conn.execute("SELECT id FROM vacancies WHERE url = %s", (vacancy.url,)).fetchone()[0]
+        save_vacancy_extras(conn, vacancy_id, payload)
         return vacancy_details(conn, vacancy_id)
 
 
@@ -315,9 +393,10 @@ def edit_vacancy(vacancy_id: UUID, payload: VacancyInput, conn: DB):
                 raise HTTPException(404, "Вакансия не найдена.")
             conn.execute("DELETE FROM vacancy_skills WHERE vacancy_id = %s", (vacancy_id,))
             add_vacancy_skills(conn, vacancy_id, vacancy)
+            save_vacancy_extras(conn, vacancy_id, payload)
             return vacancy_details(conn, vacancy_id)
     except errors.UniqueViolation as exc:
-        raise HTTPException(409, "Вакансия с этой ссылкой или внешним ID уже есть.") from exc
+        raise duplicate_vacancy(conn, vacancy, vacancy_id) from exc
 
 
 @app.delete(PREFIX + "/vacancies/{vacancy_id}", status_code=204)
