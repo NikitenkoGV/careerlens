@@ -104,3 +104,7 @@ summary { cursor: pointer; font-weight: 650; }
 .chart-group small { white-space: nowrap; font-size: 11px; }
 .activity-table { width: 100%; margin-top: 8px; border-collapse: collapse; }
 .activity-table td, .activity-table th { padding: 5px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+
+#vacancy-details-content h3 { margin-top: 14px; }
+.vacancy-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+#import-result { max-height: 48vh; overflow-y: auto; }

@@ -51,6 +51,10 @@
       </label>
       <label class="period" hidden>С <input type="date" id="from-date"></label>
       <label class="period" hidden>По <input type="date" id="to-date"></label>
+      <label id="archive-group">Вакансии
+        <select id="archive-filter"><option value="active">Активные</option><option value="archived">Архив</option><option value="all">Все</option></select>
+      </label>
+      <label class="list-filter check"><input id="favorite-filter" type="checkbox"> Избранное</label>
       <button id="reset-filters" type="button">Сбросить</button>
     </div>
 
@@ -72,6 +76,13 @@
         <label>Зарплата до<input name="salary_max" type="number" min="0" max="9999999999.99" step="0.01"></label>
         <label>Валюта<input name="salary_currency" maxlength="3" pattern="[A-Za-z]{3}" placeholder="RUB"></label>
         <label>Дата публикации<input name="posted_at" type="datetime-local"></label>
+        <label>Формат работы<select name="work_format"><option value="">Не указан</option><option value="remote">Удалённо</option><option value="hybrid">Гибрид</option><option value="onsite">В офисе</option></select></label>
+        <label>Занятость<input name="employment_type" maxlength="60" placeholder="Например, полная"></label>
+        <label>Уровень<input name="seniority" maxlength="60" placeholder="Например, Junior"></label>
+        <label>Приём заявок до<input name="closing_date" type="date"></label>
+        <label class="wide">Метки<input name="tags" placeholder="Стажировка; интересная команда"></label>
+        <label class="wide">Описание<textarea name="description" rows="3" maxlength="20000"></textarea></label>
+        <label class="wide">Личная заметка<textarea name="personal_note" rows="2" maxlength="5000"></textarea></label>
         <label class="wide">Обязательные навыки<input name="required_skills" placeholder="SQL; PostgreSQL; BPMN"></label>
         <label class="wide">Желательные навыки<input name="preferred_skills" placeholder="Python; Docker"></label>
       </div>
@@ -92,6 +103,11 @@
     </form>
   </dialog>
 
+  <dialog id="vacancy-details-dialog" aria-label="Карточка вакансии">
+    <div id="vacancy-details-content"></div>
+    <div class="dialog-actions"><button type="button" data-close>Закрыть</button></div>
+  </dialog>
+
   <dialog id="application-dialog">
     <form id="application-form">
       <div class="dialog-header"><h2 id="application-title">Отклик</h2><button type="button" data-close aria-label="Закрыть">×</button></div>
@@ -108,12 +124,12 @@
   <dialog id="import-dialog">
     <form id="import-form">
       <div class="dialog-header"><h2>Импорт CSV</h2><button type="button" data-close aria-label="Закрыть">×</button></div>
-      <p class="muted">Файл в UTF-8, до 2 МБ. Повторные вакансии будут пропущены.</p>
+      <p class="muted">Выбери CSV в UTF-8 до 2 МБ. Сначала увидишь результаты проверки, затем сможешь сохранить подходящие строки.</p>
       <p><a id="sample" href="/api/v1/import/template" download>Скачать пример CSV</a></p>
       <label>Файл<input type="file" name="file" accept=".csv,text/csv" required></label>
       <p class="form-error" role="alert" hidden></p>
       <div id="import-result" role="status"></div>
-      <div class="dialog-actions"><button type="button" data-close>Закрыть</button><button type="submit" class="primary">Импортировать</button></div>
+      <div class="dialog-actions"><button type="button" data-close>Закрыть</button><button type="submit" class="primary">Проверить файл</button></div>
     </form>
   </dialog>
 </body>
