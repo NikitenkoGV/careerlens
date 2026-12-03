@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 import logging
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -24,7 +24,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from careerlens import reports
-from careerlens.importer import add_vacancy_skills, connect, import_rows, insert_vacancy, parse_row, preview_rows
+from careerlens.importer import add_vacancy_skills, VacancyRow, connect, import_rows, insert_vacancy, parse_row, preview_rows
 
 load_dotenv(Path.cwd() / ".env")
 WEB = Path(__file__).with_name("web")
@@ -110,7 +110,7 @@ class VacancyInput(VacancyExtras):
     preferred_skills: str | list[str] = ""
 
     def to_row(self):
-        values = self.model_dump()
+        values = self.model_dump(include={field.name for field in fields(VacancyRow)})
         for key in ("required_skills", "preferred_skills"):
             if isinstance(values[key], list):
                 values[key] = ";".join(values[key])
@@ -345,7 +345,7 @@ def update_vacancy_flags(vacancy_id: UUID, payload: VacancyFlags, conn: DB):
 def save_vacancy_extras(conn, vacancy_id, payload: VacancyInput):
     fields = payload.model_dump(include=set(VacancyExtras.model_fields), exclude_unset=True)
     if "tags" in fields:
-        fields["tags"] = list(dict.fromkeys(tag.lower() for tag in fields["tags"]))
+        fields["tags"] = list(dict.fromkeys(tag.strip().lower() for tag in fields["tags"] if tag.strip()))
     if fields:
         assignments = sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(key)) for key in fields)
         conn.execute(sql.SQL("UPDATE vacancies SET {} WHERE id = %s").format(assignments),
