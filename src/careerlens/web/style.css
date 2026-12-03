@@ -82,3 +82,25 @@ dialog form, #transition-fields { display: grid; gap: 13px; }
   .brand-caption, .api-link { display: none; }
   main { padding-block: 24px; }
 }
+
+.toolbar .check { display: flex; align-items: center; min-height: 40px; }
+.toolbar .check input { width: auto; accent-color: var(--accent); }
+button.tag { cursor: pointer; border: 1px solid transparent; }
+button.tag:hover { border-color: var(--accent); }
+.skill-picker { border: 1px solid var(--line); padding: 10px 12px; border-radius: 9px; }
+summary { cursor: pointer; font-weight: 650; }
+.skill-picker .fields, .skill-picker .tags { margin-top: 9px; }
+.activity { margin-bottom: 16px; }
+.activity h2 { margin-bottom: 4px; }
+.chart-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-block: 10px; }
+.chart-key::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; background: var(--series); }
+.chart-column { display: block; width: min(36%, 22px); border-radius: 4px 4px 0 0; background: var(--series); }
+.saved { --series: #287353; }
+.sent { --series: #4f62a6; }
+.chart-scroll { overflow-x: auto; margin-bottom: 12px; }
+.chart-plot { display: grid; grid-template-columns: repeat(var(--columns), minmax(55px, 1fr)); gap: 5px; }
+.chart-bars { height: 132px; display: flex; gap: 4px; align-items: end; justify-content: center; border-bottom: 1px solid var(--line); }
+.chart-group { text-align: center; }
+.chart-group small { white-space: nowrap; font-size: 11px; }
+.activity-table { width: 100%; margin-top: 8px; border-collapse: collapse; }
+.activity-table td, .activity-table th { padding: 5px 8px; border-bottom: 1px solid var(--line); text-align: left; }
