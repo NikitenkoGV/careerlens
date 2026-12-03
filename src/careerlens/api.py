@@ -7,6 +7,7 @@ import logging
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 from typing import Annotated, Literal
@@ -23,7 +24,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from careerlens import reports
-from careerlens.importer import add_vacancy_skills, connect, import_rows, insert_vacancy, parse_row
+from careerlens.importer import add_vacancy_skills, connect, import_rows, insert_vacancy, parse_row, preview_rows
 
 load_dotenv(Path.cwd() / ".env")
 WEB = Path(__file__).with_name("web")
@@ -248,7 +249,7 @@ async def same_origin_writes(request: Request, call_next):
         if (origin and origin != expected) or request.headers.get("sec-fetch-site") == "cross-site":
             return JSONResponse({"detail": "Запрос должен исходить из CareerLens."}, status_code=403)
         if request.method != "DELETE":
-            expected_type = "text/csv" if request.url.path == "/api/v1/import" else "application/json"
+            expected_type = "text/csv" if request.url.path in {"/api/v1/import", "/api/v1/import/preview"} else "application/json"
             if request.headers.get("content-type", "").split(";")[0].strip().lower() != expected_type:
                 return JSONResponse({"detail": f"Ожидается Content-Type: {expected_type}."}, status_code=415)
     response = await call_next(request)
@@ -464,22 +465,64 @@ def change_status(application_id: UUID, payload: StatusInput, conn: DB):
         return updated
 
 
-def read_import(raw: bytes):
+def read_import(raw: bytes, *, preview: bool):
     with connect() as conn:
-        return asdict(import_rows(StringIO(raw.decode("utf-8-sig"), newline=""), conn))
+        stream = StringIO(raw.decode("utf-8-sig"), newline="")
+        if preview:
+            return {**preview_rows(stream, conn), "checksum": sha256(raw).hexdigest()}
+        return asdict(import_rows(stream, conn))
 
 
-@app.post(PREFIX + "/import", response_model=ImportResult, openapi_extra={
-    "requestBody": {"required": True, "content": {"text/csv": {"schema": {"type": "string"}}}},
-})
-async def upload_csv(request: Request):
+async def csv_body(request: Request) -> bytes:
     data = bytearray()
     async for chunk in request.stream():
         if len(data) + len(chunk) > MAX_CSV_BYTES:
             raise HTTPException(413, "Размер CSV превышает 2 МБ.")
         data.extend(chunk)
+    return bytes(data)
+
+
+CSV_REQUEST = {"requestBody": {"required": True, "content": {"text/csv": {"schema": {"type": "string"}}}}}
+
+
+class PreviewExample(BaseModel):
+    row: int
+    title: str
+    company: str
+    track: Track
+
+
+class PreviewDuplicate(BaseModel):
+    row: int
+    title: str
+    vacancy_id: UUID | None
+
+
+class ImportPreview(BaseModel):
+    ready: int
+    skipped: int
+    errors: list[tuple[int, str]]
+    examples: list[PreviewExample]
+    duplicates: list[PreviewDuplicate]
+    checksum: str
+
+
+@app.post(PREFIX + "/import/preview", response_model=ImportPreview, openapi_extra=CSV_REQUEST)
+async def preview_csv(request: Request):
     try:
-        return await run_in_threadpool(read_import, bytes(data))
+        return await run_in_threadpool(read_import, await csv_body(request), preview=True)
+    except (ValueError, csv.Error) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post(PREFIX + "/import", response_model=ImportResult, openapi_extra=CSV_REQUEST)
+async def upload_csv(request: Request):
+    data = await csv_body(request)
+    checksum = request.headers.get("x-csv-checksum")
+    if checksum is not None and checksum != sha256(data).hexdigest():
+        raise HTTPException(409, "Файл изменился. Проверьте его заново.")
+    try:
+        return await run_in_threadpool(read_import, data, preview=False)
     except (ValueError, csv.Error) as exc:
         raise HTTPException(422, str(exc)) from exc
 

@@ -60,6 +60,8 @@ def parse_salary(value: str | None, field_name: str) -> Decimal | None:
         raise ValueError(f"поле {field_name}: ожидалось число") from exc
     if not amount.is_finite() or amount < 0:
         raise ValueError(f"поле {field_name}: значение должно быть неотрицательным числом")
+    if amount > Decimal("9999999999.99") or amount != amount.quantize(Decimal("0.01")):
+        raise ValueError(f"поле {field_name}: максимум 9999999999.99 и два знака после точки")
     return amount
 
 
@@ -83,6 +85,8 @@ def parse_skills(value: str | None) -> tuple[str, ...]:
     normalized: list[str] = []
     for item in (value or "").split(";"):
         name = item.strip().lower()
+        if len(name) > 100:
+            raise ValueError("название навыка должно быть не длиннее 100 символов")
         if name and name not in normalized:
             normalized.append(name)
     return tuple(normalized)
@@ -98,6 +102,14 @@ def parse_row(row: dict[str, str | None]) -> VacancyRow:
     for name, value in (("title", title), ("company", company), ("url", url), ("track", track)):
         if not value:
             raise ValueError(f"обязательное поле {name} не заполнено")
+
+    bounded = {"source": (source, 80), "title": (title, 200), "company": (company, 200),
+               "external_id": (clean(row.get("external_id")), 200), "location": (clean(row.get("location")), 200)}
+    for field_name, (value, limit) in bounded.items():
+        if len(value) > limit:
+            raise ValueError(f"поле {field_name}: максимум {limit} символов")
+    if any("\x00" in value for value in row.values() if value is not None):
+        raise ValueError("запись содержит недопустимый нулевой символ")
 
     parsed_url = urlsplit(url)
     if (
@@ -228,8 +240,7 @@ def import_csv(path: Path, conn: psycopg.Connection) -> ImportSummary:
         return import_rows(csv_file, conn)
 
 
-def import_rows(csv_file: TextIO, conn: psycopg.Connection) -> ImportSummary:
-    summary = ImportSummary()
+def csv_records(csv_file: TextIO):
     reader = csv.DictReader(csv_file, strict=True)
     if not reader.fieldnames:
         raise ValueError("CSV-файл пуст или в нём нет строки заголовков")
@@ -241,25 +252,73 @@ def import_rows(csv_file: TextIO, conn: psycopg.Connection) -> ImportSummary:
 
     try:
         for record_number, row in enumerate(reader, start=2):
-            # Logical record number counts the header and treats quoted multiline fields as one record.
             if None in row or any(value is None for value in row.values()):
-                summary.errors.append((record_number, "число полей не совпадает с заголовком"))
-                continue
-            if not any(clean(value) for value in row.values()):
-                continue
-            try:
-                vacancy = parse_row(row)
-                if insert_vacancy(conn, vacancy):
-                    summary.created += 1
-                else:
-                    summary.skipped += 1
-            except ValueError as exc:
-                summary.errors.append((record_number, str(exc)))
-            except (errors.DataError, errors.IntegrityError) as exc:
-                summary.errors.append((record_number, exc.diag.message_primary or "ошибка данных"))
+                yield record_number, "число полей не совпадает с заголовком"
+            elif any(clean(value) for value in row.values()):
+                try:
+                    yield record_number, parse_row(row)
+                except ValueError as exc:
+                    yield record_number, str(exc)
     except csv.Error:
-        summary.errors.append((reader.line_num, "повреждён CSV; чтение остановлено"))
+        yield reader.line_num, "повреждён CSV; чтение остановлено"
+
+
+def import_rows(csv_file: TextIO, conn: psycopg.Connection) -> ImportSummary:
+    summary = ImportSummary()
+    for number, result in csv_records(csv_file):
+        if isinstance(result, str):
+            summary.errors.append((number, result))
+            continue
+        try:
+            if insert_vacancy(conn, result):
+                summary.created += 1
+            else:
+                summary.skipped += 1
+        except (errors.DataError, errors.IntegrityError) as exc:
+            summary.errors.append((number, exc.diag.message_primary or "ошибка данных"))
     return summary
+
+
+def preview_rows(csv_file: TextIO, conn: psycopg.Connection) -> dict:
+    vacancies = []
+    issues = []
+    for number, result in csv_records(csv_file):
+        if isinstance(result, str):
+            issues.append((number, result))
+        else:
+            vacancies.append((number, result))
+    urls = [row.url for _, row in vacancies]
+    paired = [(row.source, row.external_id) for _, row in vacancies if row.external_id is not None]
+    by_url, by_id = {}, {}
+    for vacancy_id, url, source, external_id in conn.execute(
+        """SELECT id, url, source, external_id FROM vacancies
+           WHERE url = ANY(%s::text[]) OR (source, external_id) IN (
+               SELECT * FROM unnest(%s::text[], %s::text[])
+           )""",
+        (urls, [source for source, _ in paired], [ext for _, ext in paired]),
+    ):
+        by_url[url] = vacancy_id
+        if external_id is not None:
+            by_id[source, external_id] = vacancy_id
+
+    seen_urls, seen_ids = set(), set()
+    examples, duplicates = [], []
+    ready = skipped = 0
+    for number, row in vacancies:
+        key = (row.source, row.external_id)
+        existing = by_url.get(row.url) or by_id.get(key)
+        if existing or row.url in seen_urls or key in seen_ids:
+            skipped += 1
+            if len(duplicates) < 30:
+                duplicates.append({"row": number, "title": row.title, "vacancy_id": existing})
+            continue
+        seen_urls.add(row.url)
+        if row.external_id is not None:
+            seen_ids.add(key)
+        ready += 1
+        if len(examples) < 30:
+            examples.append({"row": number, "title": row.title, "company": row.company, "track": row.track})
+    return dict(ready=ready, skipped=skipped, errors=issues, examples=examples, duplicates=duplicates)
 
 
 def main() -> int:
