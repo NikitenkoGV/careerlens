@@ -57,3 +57,26 @@ WHERE a.created_at >= %(start)s AND a.created_at < %(end)s
 GROUP BY a.status
 ORDER BY a.status
 """
+
+ACTIVITY = """
+WITH events AS (
+    SELECT (created_at AT TIME ZONE 'UTC')::date AS day, 1 AS saved, 0 AS sent
+    FROM vacancies
+    WHERE created_at >= %(chart_start)s AND created_at < %(end)s
+      AND (%(track)s::career_track IS NULL OR track = %(track)s)
+    UNION ALL
+    SELECT (a.applied_at AT TIME ZONE 'UTC')::date, 0, 1
+    FROM applications a JOIN vacancies v ON v.id = a.vacancy_id
+    WHERE a.applied_at >= %(chart_start)s AND a.applied_at < %(end)s
+      AND (%(track)s::career_track IS NULL OR v.track = %(track)s)
+), totals AS (
+    SELECT (day - %(chart_day)s) / %(step)s AS bucket, sum(saved) AS saved, sum(sent) AS sent
+    FROM events GROUP BY bucket
+)
+SELECT %(chart_day)s + n * %(step)s AS start,
+       least(%(chart_day)s + n * %(step)s + (%(step)s - 1), %(last)s) AS "end",
+       coalesce(saved, 0) AS vacancies, coalesce(sent, 0) AS applications
+FROM generate_series(0, (%(last)s - %(chart_day)s) / %(step)s) AS bins(n)
+LEFT JOIN totals ON totals.bucket = n
+ORDER BY n
+"""
