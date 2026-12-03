@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "careerlens"
-version = "1.1.0"
+version = "1.2.0"
 description = "Personal vacancy and application tracker"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,6 +16,7 @@ dependencies = [
 ]
 
 [project.scripts]
+careerlens-migrate = "careerlens.migrate:main"
 careerlens-import = "careerlens.importer:main"
 
 [tool.setuptools.packages.find]
