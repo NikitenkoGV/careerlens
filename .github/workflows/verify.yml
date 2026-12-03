@@ -36,9 +36,20 @@ jobs:
         run: node --check src/careerlens/web/app.js
       - name: Verify upgrade, API and backup
         run: |
-          PG_BIN=/usr/lib/postgresql/17/bin
-          if [ ! -x "$PG_BIN/pg_dump" ]; then
-            sudo apt-get update
-            sudo apt-get install -y postgresql-client-17
-          fi
+          PG_BIN=$(mktemp -d)
+          cat > "$PG_BIN/pg_dump" <<'SCRIPT'
+          #!/bin/sh
+          exec docker run --rm --network host -v /tmp:/tmp \
+            -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD -e PGSSLMODE \
+            postgres:17 "${0##*/}" "$@"
+          SCRIPT
+          cp "$PG_BIN/pg_dump" "$PG_BIN/pg_restore"
+          chmod +x "$PG_BIN/pg_dump" "$PG_BIN/pg_restore"
           CAREERLENS_PG_BIN="$PG_BIN" python scripts/verify_release.py
+      - name: Verify the Compose startup
+        run: |
+          docker compose up -d --build
+          curl --retry 20 --retry-all-errors --retry-delay 2 --fail http://127.0.0.1:8000/api/v1/health
+      - name: Remove the disposable Compose project
+        if: always()
+        run: docker compose down -v
