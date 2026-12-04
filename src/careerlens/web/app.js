@@ -1,4 +1,4 @@
-import { skillGroups } from "./skills.js";
+
 
 const tracks = {
   system_analyst: "Системный аналитик",
@@ -12,6 +12,9 @@ const statuses = {
   offer: "Оффер", rejected: "Отказ", withdrawn: "Отозван",
 };
 const views = {
+  skills: ["Мои навыки", "Отметь знакомые навыки и составь план обучения."],
+  comparison: ["Сравнение вакансий", "Выбери от двух до пяти вакансий и сравни требования."],
+  settings: ["Справочники", "Управляй направлениями и метками вакансий."],
   today: ["Сегодня", "Сроки, просроченные действия и ближайшие интервью."],
   vacancies: ["Вакансии", "Сохраняй интересные предложения и планируй отклики."],
   applications: ["Отклики", "Отслеживай этапы и договорённости по каждой вакансии."],
@@ -52,8 +55,6 @@ function options(select, choices) {
   for (const [value, label] of Object.entries(choices)) select.add(new Option(label, value));
 }
 
-options(byId("track"), tracks);
-options(vacancyForm.elements.track, tracks);
 options(byId("status-filter"), statuses);
 
 async function api(path, { method = "GET", json, csv, checksum } = {}) {
@@ -142,21 +143,72 @@ function originalLink(url) {
   }
 }
 
-const catalog = Object.values(skillGroups).flat().sort((a, b) => a.localeCompare(b, "ru"));
-for (const name of catalog) byId("catalog-names").append(new Option(name));
-options(byId("skill-category"), Object.fromEntries(Object.keys(skillGroups).map((name) => [name, name])));
-byId("catalog-title").textContent = "Каталог навыков · " + catalog.length;
+let catalog = [];
+let tagEntries = [];
+let trackEntries = [];
+let savedViews = [];
+const compared = new Map();
+const standaloneViews = ["today", "skills", "comparison", "settings"];
+const skillLevels = { learning: "Изучаю", practical: "Могу применять", confident: "Уверенно применяю" };
+const priorities = { low: "Низкий", normal: "Средний", high: "Высокий" };
+const progressStates = { planned: "Запланировано", active: "В работе", done: "Готово" };
+const skillScreen = { tab: "profile", query: "", track: "" };
+
+function replaceOptions(select, choices) {
+  const prior = select.value;
+  select.replaceChildren();
+  options(select, choices);
+  if (Object.hasOwn(choices, prior)) select.value = prior;
+}
+
+async function loadCatalog() {
+  catalog = await api("/skills");
+  const names = byId("catalog-names");
+  names.replaceChildren(...catalog.map((item) => new Option(item.name, item.name)));
+  const categories = [...new Set(catalog.map((entry) => entry.category || "Свои и без категории"))].sort();
+  replaceOptions(byId("skill-category"), { "": "Все категории", ...Object.fromEntries(categories.map((name) => [name, name])) });
+  byId("catalog-title").textContent = "Каталог навыков · " + catalog.length;
+}
+
+async function loadReferenceData() {
+  [trackEntries, tagEntries, savedViews] = await Promise.all([api("/tracks"), api("/tags"), api("/saved-views")]);
+  for (const entry of trackEntries) tracks[entry.code] = entry.name;
+  const labels = Object.fromEntries(trackEntries.map((entry) => [entry.code, entry.name + (entry.archived ? " · архив" : "")]));
+  replaceOptions(byId("track"), { "": "Все направления", ...labels });
+  replaceOptions(byId("tag-filter"), { "": "Все метки", ...Object.fromEntries(tagEntries.map((item) => [
+    item.name, item.name + (item.archived ? " · архив" : ""),
+  ])) });
+  byId("tag-names").replaceChildren(...tagEntries.filter((entry) => !entry.archived).map((entry) => new Option(entry.name)));
+  replaceOptions(byId("saved-view"), { "": "Выбрать", ...Object.fromEntries(savedViews.map((item) => [item.id, item.name])) });
+  byId("delete-view").disabled = !byId("saved-view").value;
+}
+
+function trackOptionsForVacancy(existing) {
+  replaceOptions(vacancyForm.elements.track, Object.fromEntries(
+    trackEntries.filter((entry) => !entry.archived || entry.code === existing).map((entry) => [entry.code, entry.name]),
+  ));
+}
+
+function toggleCompare(item, control) {
+  if (compared.has(item.id)) compared.delete(item.id);
+  else if (compared.size >= 5) { notify("Для сравнения можно выбрать до пяти вакансий.", true); return; }
+  else compared.set(item.id, item.title);
+  control.setAttribute("aria-pressed", String(compared.has(item.id)));
+  control.textContent = compared.has(item.id) ? "В сравнении" : "Сравнить";
+  byId("comparison-count").textContent = compared.size ? String(compared.size) : "";
+}
 
 function showSkillPicks() {
   const category = byId("skill-category").value;
   const query = byId("skill-search").value.trim().toLowerCase();
-  const matches = (skillGroups[category] || catalog).filter((name) => name.toLowerCase().includes(query));
+  const matches = catalog.filter((entry) => (!category || (entry.category || "Свои и без категории") === category)
+    && [entry.name, ...entry.aliases].some((name) => name.toLowerCase().includes(query)));
   const picks = byId("skill-picks");
   picks.replaceChildren();
   byId("skill-feedback").textContent = matches.length > 30
     ? "Показано 30 из " + matches.length + ". Уточни поиск или выбери категорию."
     : matches.length ? "" : "Совпадений нет. Свой навык можно вписать в поле выше.";
-  for (const name of matches.slice(0, 30)) {
+  for (const { name } of matches.slice(0, 30)) {
     picks.append(button("+ " + name, () => {
       const field = vacancyForm.elements[byId("skill-target").value];
       const values = field.value.split(";").map((value) => value.trim()).filter(Boolean);
@@ -204,6 +256,24 @@ async function showVacancy(id) {
     }));
     const link = originalLink(item.url);
     if (link) actions.append(link);
+    actions.append(comparisonButton(item));
+    const coverage = el("div", "", "muted");
+    const coverageButton = button("Проверить навыки", async () => {
+      coverageButton.disabled = true;
+      try {
+        const [result] = await api("/comparison?" + new URLSearchParams([["ids", item.id]]));
+        coverage.replaceChildren(el("p", "Обязательные: " + renderedCoverage(result.required)),
+          el("p", "Желательные: " + renderedCoverage(result.preferred)));
+        for (const skill of result.skills.filter((entry) => !entry.level || entry.level === "learning")) {
+          coverage.append(el("small", skill.name + " · " + (skill.level ? "изучаю" : "нет в профиле") + " "));
+        }
+      } catch (error) {
+        coverage.textContent = error.message;
+      } finally {
+        coverageButton.disabled = false;
+      }
+    });
+    actions.append(coverageButton);
     content.replaceChildren(heading, ...paragraphs.map((text) => el("p", text, "muted")));
     for (const [label, value] of [
       ["Описание", item.description], ["Личная заметка", item.personal_note],
@@ -212,7 +282,7 @@ async function showVacancy(id) {
     ]) {
       if (value) content.append(el("h3", label), el("p", value, "vacancy-text"));
     }
-    content.append(actions);
+    content.append(actions, coverage);
   } catch (error) {
     if (request === dialog.request && dialog.open) content.replaceChildren(el("p", error.message, "form-error"));
   }
@@ -229,6 +299,16 @@ async function changeVacancyFlag(item, flag, value, control) {
     notify(error.message, true);
     control.disabled = false;
   }
+}
+
+function comparisonButton(item) {
+  const control = button(compared.has(item.id) ? "В сравнении" : "Сравнить", () => toggleCompare(item, control));
+  control.setAttribute("aria-pressed", String(compared.has(item.id)));
+  return control;
+}
+
+function renderedCoverage(coverage) {
+  return coverage.total ? coverage.matched + "/" + coverage.total + " · " + number.format(coverage.percent) + "%" : "Нет данных";
 }
 
 function vacancyCard(item) {
@@ -255,7 +335,7 @@ function vacancyCard(item) {
 
   const actions = el("div", "", "card-actions");
   actions.append(button(item.application_id ? "Открыть отклик" : "Завести отклик", () => openApplication(item), "primary"));
-  actions.append(button("Карточка", () => showVacancy(item.id)));
+  actions.append(button("Карточка", () => showVacancy(item.id)), comparisonButton(item));
   const archive = button(item.archived_at ? "Восстановить" : "В архив",
     () => changeVacancyFlag(item, "archived", !item.archived_at, archive));
   actions.append(archive);
@@ -273,8 +353,14 @@ function renderVacancies(data) {
       : "Вакансии не найдены. Добавь первую вручную или загрузи CSV.", "empty"));
     return;
   }
-  const cards = el("div", "", "card-grid");
-  cards.append(...data.items.map(vacancyCard));
+  const cards = byId("vacancy-layout").value === "table"
+    ? buildTable(["Вакансия", "Компания", "Направление", "Зарплата", ""], data.items.map((item) => {
+        const actions = el("div", "", "card-actions");
+        actions.append(button("Открыть", () => showVacancy(item.id)), comparisonButton(item));
+        return [item.title, item.company, tracks[item.track] || item.track, salary(item), actions];
+      }))
+    : el("div", "", "card-grid");
+  if (cards.classList.contains("card-grid")) cards.append(...data.items.map(vacancyCard));
   const pagination = el("div", "", "pagination");
   const back = button("← Назад", () => { offset -= pageSize; refresh(); });
   const next = button("Далее →", () => { offset += pageSize; refresh(); });
@@ -506,6 +592,29 @@ async function refresh() {
   const params = new URLSearchParams();
   if (byId("track").value) params.set("track", byId("track").value);
   let endpoint = "/vacancies";
+  if (view === "skills" || view === "comparison" || view === "settings") {
+    try {
+      if (view === "settings") renderSettings();
+      else if (view === "skills") {
+        const data = await api("/skills/gaps?" + new URLSearchParams(skillScreen.track ? { track: skillScreen.track } : {}));
+        if (requestId === identity) renderSkills(data);
+      } else {
+        const ids = [...compared.keys()];
+        const data = ids.length < 2 ? [] : await api("/comparison?" + new URLSearchParams(ids.map((id) => ["ids", id])));
+        if (requestId === identity) renderComparison(data);
+      }
+    } catch (error) {
+      if (requestId === identity) workspace.replaceChildren(el("p", error.message, "empty"));
+      if (view === "comparison" && requestId === identity) {
+        workspace.append(button("Сбросить выбор", () => {
+          compared.clear(); byId("comparison-count").textContent = ""; refresh();
+        }));
+      }
+    } finally {
+      if (requestId === identity) workspace.setAttribute("aria-busy", "false");
+    }
+    return;
+  }
   if (view === "today") {
     endpoint = "/today";
     params.set("before", localDay(null, 7).toISOString());
@@ -527,6 +636,7 @@ async function refresh() {
     if (byId("has-salary").checked) params.set("has_salary", "true");
     params.set("sort", byId("sort").value);
     if (byId("favorite-filter").checked) params.set("favorite", "true");
+    if (byId("tag-filter").value) params.set("tag", byId("tag-filter").value);
     if (view === "vacancies") params.set("archive", byId("archive-filter").value);
     params.set("limit", pageSize);
     params.set("offset", offset);
@@ -561,7 +671,7 @@ function switchView(next) {
   }
   byId("page-title").textContent = views[view][0];
   byId("page-description").textContent = views[view][1];
-  byId("toolbar").hidden = view === "today";
+  byId("toolbar").hidden = standaloneViews.includes(view);
   byId("search-group").hidden = view === "analytics";
   byId("status-group").hidden = view !== "applications";
   for (const node of document.querySelectorAll(".period")) node.hidden = view !== "analytics";
@@ -581,6 +691,7 @@ function inputDate(date) {
 function openVacancy(item = null) {
   vacancyBeingEdited = item;
   vacancyForm.reset();
+  trackOptionsForVacancy(item?.track);
   showSkillPicks();
   formError(vacancyForm);
   byId("vacancy-title").textContent = item ? "Изменить вакансию" : "Новая вакансия";
@@ -609,6 +720,7 @@ onSubmit(vacancyForm, async () => {
   }
   await api(item ? "/vacancies/" + item.id : "/vacancies", { method: item ? "PUT" : "POST", json: body });
   byId("vacancy-dialog").close();
+  await Promise.all([loadCatalog(), loadReferenceData()]);
   notify(item ? "Изменения сохранены." : "Вакансия добавлена.");
   refresh();
 });
@@ -628,6 +740,7 @@ let applicationVersion = null;
 const editor = byId("attempt-editor");
 const editorForm = byId("attempt-editor-form");
 let saveEditor = null;
+let afterEditor = null;
 
 function editorField(label, name, type, value = "", limit = 0, required = false) {
   const row = el("label", label);
@@ -642,18 +755,19 @@ function editorField(label, name, type, value = "", limit = 0, required = false)
   return row;
 }
 
-function editAttempt(title, fields, action) {
+function editAttempt(title, fields, action, after = () => openApplication(vacancyForApplication)) {
   byId("editor-title").textContent = title;
   byId("editor-fields").replaceChildren(...fields);
   formError(editorForm);
   saveEditor = action;
+  afterEditor = after;
   editor.showModal();
 }
 
 onSubmit(editorForm, async () => {
   await saveEditor(Object.fromEntries(new FormData(editorForm)));
   editor.close();
-  await openApplication(vacancyForApplication);
+  await afterEditor();
   refresh();
 });
 
@@ -829,6 +943,7 @@ onSubmit(importForm, async () => {
       clearImportPreview();
       content.append(el("p", "Добавлено: " + result.created + " · Пропущено: " + result.skipped + " · Ошибок: " + result.errors.length));
       showImportIssues(content, result.errors);
+      await loadCatalog();
       refresh();
       return;
     }
@@ -903,10 +1018,251 @@ byId("reset-filters").addEventListener("click", () => {
   byId("has-salary").checked = false;
   byId("favorite-filter").checked = false;
   byId("archive-filter").value = "active";
+  byId("tag-filter").value = "";
+  byId("saved-view").value = "";
+  byId("delete-view").disabled = true;
   offset = 0;
   refresh();
 });
-for (const id of ["track", "status-filter", "from-date", "to-date", "sort", "has-salary", "skill-filter", "favorite-filter", "archive-filter", "attempt-layout", "due-from", "due-to"]) {
+for (const id of ["track", "status-filter", "from-date", "to-date", "sort", "has-salary", "skill-filter", "favorite-filter", "archive-filter", "attempt-layout", "due-from", "due-to", "tag-filter", "vacancy-layout"]) {
   byId(id).addEventListener("change", () => { offset = 0; refresh(); });
 }
-refresh();
+function buildTable(headers, data) {
+  const wrap = el("div", "", "chart-scroll workspace-table");
+  const table = el("table", "", "activity-table");
+  const header = table.createTHead().insertRow();
+  for (const name of headers) header.append(el("th", name));
+  const body = table.createTBody();
+  for (const values of data) {
+    const row = body.insertRow();
+    for (const value of values) {
+      const cell = row.insertCell();
+      if (value instanceof Node) cell.append(value);
+      else cell.textContent = value;
+    }
+  }
+  wrap.append(table);
+  return wrap;
+}
+
+function customSelect(label, name, values, current) {
+  const field = el("label", label);
+  const select = el("select");
+  select.name = name;
+  options(select, values);
+  select.value = current;
+  field.append(select);
+  return field;
+}
+
+function editLearning(entry) {
+  editAttempt("План обучения · " + entry.name, [
+    customSelect("Приоритет", "priority", priorities, entry.priority || "normal"),
+    customSelect("Прогресс", "progress", progressStates, entry.progress || "planned"),
+    editorField("Заметка", "note", "textarea", entry.learning_note, 2000),
+  ], (values) => api("/skills/" + entry.id + "/learning", { method: "PUT", json: values }), loadCatalog);
+}
+
+function editSkillProfile(entry) {
+  editAttempt("Навык · " + entry.name, [
+    customSelect("Уровень", "level", skillLevels, entry.profile_level || "learning"),
+    editorField("Заметка или ссылка на практику", "note", "textarea", entry.profile_note, 2000),
+  ], (values) => api("/skills/" + entry.id + "/profile", { method: "PUT", json: values }), loadCatalog);
+}
+
+async function applyWorkspaceChange(action, after) {
+  try {
+    await action();
+    await after();
+    refresh();
+  } catch (error) {
+    notify(error.message, true);
+  }
+}
+
+function renderSkills(gaps) {
+  const toolbar = el("div", "", "toolbar");
+  for (const [tab, title] of [["profile", "Профиль"], ["catalog", "Каталог"], ["gaps", "Пробелы"], ["plan", "План обучения"]]) {
+    const control = button(title, () => { skillScreen.tab = tab; refresh(); });
+    control.setAttribute("aria-pressed", String(skillScreen.tab === tab));
+    toolbar.append(control);
+  }
+  const query = el("input");
+  query.type = "search";
+  query.placeholder = "Название, категория или синоним";
+  query.setAttribute("aria-label", "Поиск навыков");
+  query.value = skillScreen.query;
+  toolbar.append(query);
+  if (skillScreen.tab === "catalog") toolbar.append(button("Добавить свой навык", () => {
+    editAttempt("Свой навык", [editorField("Название", "name", "text", "", 100, true)],
+      (values) => api("/skills", { method: "POST", json: values }), loadCatalog);
+  }));
+  if (skillScreen.tab === "gaps") {
+    const filter = customSelect("Направление", "gap-track",
+      { "": "Все направления", ...Object.fromEntries(trackEntries.map((entry) => [entry.code, entry.name])) }, skillScreen.track);
+    filter.querySelector("select").addEventListener("change", (event) => {
+      skillScreen.track = event.target.value; refresh();
+    });
+    toolbar.append(filter);
+  }
+  const result = el("div");
+  function paint() {
+    const term = skillScreen.query.trim().toLowerCase();
+    const matches = (entry) => [entry.name, entry.category || "", ...entry.aliases].some((value) => value.toLowerCase().includes(term));
+    const entries = catalog.filter((entry) => matches(entry) && (
+      skillScreen.tab === "catalog" || (skillScreen.tab === "profile" ? entry.profile_level : entry.progress)));
+    result.replaceChildren();
+    if (skillScreen.tab === "gaps") {
+      const skillsById = new Map(catalog.map((entry) => [entry.id, entry]));
+      for (const gap of gaps) {
+        const entry = skillsById.get(gap.skill_id);
+        if (!entry || !matches(entry)) continue;
+        const row = el("details", "", "panel gap-row");
+        row.append(el("summary", gap.name + " · " + gap.total + " вакансий · обязательно в " + gap.required_count));
+        const list = el("div", "", "card-actions");
+        for (const item of gap.vacancies) list.append(button(item.title + " · " + item.company, () => showVacancy(item.id)));
+        row.append(list, button(entry.progress ? "Открыть в плане" : "Добавить в план", () => editLearning(entry)));
+        result.append(row);
+      }
+    } else if (entries.length) {
+      result.append(buildTable(["Навык", "Состояние", "Заметка", ""], entries.map((entry) => {
+        const controls = el("div", "", "card-actions");
+        const learning = skillScreen.tab === "plan";
+        controls.append(button(learning ? "Изменить план" : "Указать уровень",
+          () => learning ? editLearning(entry) : editSkillProfile(entry)));
+        if (skillScreen.tab === "catalog") controls.append(button("В план", () => editLearning(entry)));
+        if (learning || skillScreen.tab === "profile") controls.append(button("Убрать", () => applyWorkspaceChange(
+          () => api("/skills/" + entry.id + (learning ? "/learning" : "/profile"), { method: "DELETE" }), loadCatalog)));
+        const state = learning ? priorities[entry.priority] + " · " + progressStates[entry.progress] : skillLevels[entry.profile_level] || "—";
+        return [entry.name, state, (learning ? entry.learning_note : entry.profile_note) || entry.category || "—", controls];
+      })));
+    }
+    if (!result.childElementCount) result.append(el("p", "Здесь пока нет записей. Навыки можно добавить из каталога.", "empty"));
+  }
+  query.addEventListener("input", () => { skillScreen.query = query.value; paint(); });
+  workspace.replaceChildren(toolbar, result);
+  paint();
+}
+
+function renderComparison(vacancies) {
+  workspace.replaceChildren();
+  const picks = el("div", "", "card-actions");
+  for (const [id, title] of compared) picks.append(button("× " + title, () => {
+    compared.delete(id);
+    byId("comparison-count").textContent = compared.size ? String(compared.size) : "";
+    refresh();
+  }));
+  picks.append(button("К вакансиям", () => switchView("vacancies")));
+  workspace.append(picks);
+  if (compared.size < 2) {
+    workspace.append(el("p", "Нажми «Сравнить» на двух или более вакансиях.", "empty"));
+    return;
+  }
+  const skills = new Map();
+  for (const vacancy of vacancies) for (const entry of vacancy.skills) skills.set(entry.skill_id, entry.name);
+  const catalogById = new Map(catalog.map((entry) => [entry.id, entry]));
+  const data = [
+    ["Компания", ...vacancies.map((v) => v.company)],
+    ["Направление", ...vacancies.map((v) => tracks[v.track] || v.track)],
+    ["Формат", ...vacancies.map((v) => [workFormats[v.work_format], v.location].filter(Boolean).join(" · ") || "—")],
+    ["Зарплата", ...vacancies.map(salary)],
+    ["Обязательные", ...vacancies.map((v) => renderedCoverage(v.required))],
+    ["Желательные", ...vacancies.map((v) => renderedCoverage(v.preferred))],
+  ];
+  for (const [id, name] of [...skills].sort((a, b) => a[1].localeCompare(b[1], "ru"))) {
+    const cell = el("div");
+    cell.append(el("strong", name));
+    const item = catalogById.get(id);
+    if (item && (!item.profile_level || item.profile_level === "learning")) {
+      cell.append(button(item.progress ? "В плане" : "Добавить навык в план", () => editLearning(item)));
+    }
+    data.push([cell, ...vacancies.map((v) => {
+      const entry = v.skills.find((skill) => skill.skill_id === id);
+      return entry ? [entry.requirement === "required" ? "Обязательный" : "Желательный",
+        skillLevels[entry.level] || "нет в профиле"].join(" · ") : "—";
+    })]);
+  }
+  workspace.append(buildTable(["Параметр", ...vacancies.map((v) => v.title)], data));
+}
+
+function renderSettings() {
+  const columns = el("div", "", "today-panels");
+  const reload = loadReferenceData;
+  const checkbox = (checked) => customSelect("Состояние", "archived",
+    { false: "Активно", true: "В архиве" }, String(checked));
+  function trackEditor(entry = null) {
+    const fields = [editorField("Название", "name", "text", entry?.name, 100, true), checkbox(entry?.archived || false)];
+    if (!entry) {
+      const code = editorField("Код для CSV, например qa_engineer", "code", "text", "", 40, true);
+      code.querySelector("input").pattern = "[a-z][a-z0-9_]{0,39}";
+      fields.unshift(code);
+    }
+    editAttempt("Направление", fields, (values) => api("/tracks/" + (entry?.code || values.code), {
+      method: "PUT", json: { name: values.name, archived: values.archived === "true" },
+    }), reload);
+  }
+  function tagEditor(entry = null) {
+    editAttempt("Метка", [editorField("Название", "name", "text", entry?.name, 40, true), checkbox(entry?.archived || false)],
+      (values) => api("/tags" + (entry ? "?" + new URLSearchParams({ previous: entry.name }) : ""), {
+        method: "PUT", json: { name: values.name, archived: values.archived === "true" },
+      }), reload);
+  }
+  for (const [title, list, edit] of [["Направления", trackEntries, trackEditor], ["Метки", tagEntries, tagEditor]]) {
+    const panel = el("section", "", "panel");
+    panel.append(el("h2", title), button("Добавить", () => edit()));
+    for (const item of list) {
+      const row = el("div", "", "agenda-row");
+      row.append(el("strong", item.name + (item.archived ? " · архив" : "")));
+      if (item.code) row.append(el("small", item.code));
+      row.append(button("Изменить", () => edit(item)));
+      panel.append(row);
+    }
+    columns.append(panel);
+  }
+  workspace.replaceChildren(columns);
+}
+
+const savedFields = {
+  search: "search", track: "track", skill: "skill-filter", tag: "tag-filter", sort: "sort",
+  archive: "archive-filter", favorite: "favorite-filter", has_salary: "has-salary", layout: "vacancy-layout",
+};
+
+byId("saved-view").addEventListener("change", (event) => {
+  const selection = savedViews.find((row) => row.id === event.target.value);
+  byId("delete-view").disabled = !selection;
+  if (!selection) return;
+  for (const [key, id] of Object.entries(savedFields)) {
+    const field = byId(id);
+    if (field.type === "checkbox") field.checked = selection.filters[key];
+    else field.value = selection.filters[key];
+  }
+  offset = 0;
+  refresh();
+});
+
+byId("save-view").addEventListener("click", () => {
+  let created;
+  editAttempt("Новая подборка", [editorField("Название", "name", "text", "", 80, true)], async (values) => {
+    const filters = Object.fromEntries(Object.entries(savedFields).map(([key, id]) => {
+      const field = byId(id);
+      return [key, field.type === "checkbox" ? field.checked : field.value];
+    }));
+    created = await api("/saved-views", { method: "POST", json: { name: values.name, filters } });
+  }, async () => {
+    await loadReferenceData();
+    byId("saved-view").value = created.id;
+    byId("delete-view").disabled = false;
+  });
+});
+
+byId("delete-view").addEventListener("click", () => {
+  const selection = savedViews.find((row) => row.id === byId("saved-view").value);
+  if (selection && window.confirm("Удалить подборку «" + selection.name + "»?")) {
+    applyWorkspaceChange(() => api("/saved-views/" + selection.id, { method: "DELETE" }), loadReferenceData);
+  }
+});
+
+Promise.all([loadCatalog(), loadReferenceData()]).then(refresh).catch((error) => {
+  workspace.setAttribute("aria-busy", "false");
+  workspace.replaceChildren(el("p", error.message, "empty"), button("Повторить", () => window.location.reload()));
+});

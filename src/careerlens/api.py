@@ -24,18 +24,19 @@ from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from careerlens import reports
-from careerlens.importer import add_vacancy_skills, VacancyRow, connect, import_rows, insert_vacancy, parse_row, preview_rows
+from careerlens import reports, workspace
+from careerlens.importer import add_vacancy_skills, VacancyRow, connect, import_rows, insert_vacancy, parse_row, preview_rows, require_track
 
 load_dotenv(Path.cwd() / ".env")
 WEB = Path(__file__).with_name("web")
 MAX_CSV_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CareerLens", version="1.3.0", docs_url="/docs")
+app = FastAPI(title="CareerLens", version="1.4.0", docs_url="/docs")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
 app.mount("/assets", StaticFiles(directory=WEB), name="assets")
+app.include_router(workspace.router, prefix="/api/v1")
 
-Track = Literal["data_analyst", "system_analyst", "database_admin", "other"]
+Track = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")]
 Status = Literal["saved", "planned", "applied", "screening", "interview", "offer", "rejected", "withdrawn"]
 TRANSITIONS = {
     "saved": ("planned", "withdrawn"),
@@ -66,15 +67,18 @@ SELECT v.*, a.id AS application_id, a.status AS application_status, a.applied_at
 FROM vacancies v
 """ + LATEST_ATTEMPT
 VACANCY_FILTER = """
-WHERE (%(track)s::career_track IS NULL OR v.track = %(track)s)
+WHERE (%(track)s::text IS NULL OR v.track = %(track)s)
   AND (NOT %(favorite)s OR v.favorite)
   AND (%(archive)s = 'all' OR (v.archived_at IS NOT NULL) = (%(archive)s = 'archived'))
+  AND (%(tag)s = '' OR lower(%(tag)s) = ANY(v.tags))
   AND (NOT %(tracked)s OR a.id IS NOT NULL)
   AND (%(status)s::application_status IS NULL OR a.status = %(status)s)
   AND (NOT %(has_salary)s OR v.salary_min IS NOT NULL OR v.salary_max IS NOT NULL)
   AND (%(skill)s = '' OR EXISTS (
       SELECT 1 FROM vacancy_skills vs JOIN skills s ON s.id = vs.skill_id
-      WHERE vs.vacancy_id = v.id AND s.name = lower(%(skill)s)
+      WHERE vs.vacancy_id = v.id AND (s.name = lower(%(skill)s) OR EXISTS (
+          SELECT 1 FROM skill_aliases WHERE alias = lower(%(skill)s) AND skill_id = s.id
+      ))
   ))
   AND (strpos(lower(v.title), lower(%(search)s)) > 0
        OR strpos(lower(v.company), lower(%(search)s)) > 0
@@ -391,9 +395,10 @@ def list_vacancies(conn: DB, track: Track | None = None, search: str = Query("",
                    tracked: bool = False, status: Status | None = None,
                    skill: str = Query("", max_length=100), has_salary: bool = False,
                    sort: Literal["recent", "oldest", "company"] = "recent",
-                   favorite: bool = False, archive: Literal["active", "archived", "all"] = "all"):
+                   favorite: bool = False, archive: Literal["active", "archived", "all"] = "all",
+                   tag: str = Query("", max_length=40)):
     params = dict(track=track, search=search.strip(), limit=limit, offset=offset, tracked=tracked, status=status,
-                  skill=skill.strip(), has_salary=has_salary, favorite=favorite, archive=archive)
+                  skill=skill.strip(), has_salary=has_salary, favorite=favorite, archive=archive, tag=tag.strip())
     count_sql = "SELECT count(*) FROM vacancies v " + LATEST_ATTEMPT + VACANCY_FILTER
     order = {"recent": "v.created_at DESC", "oldest": "v.created_at", "company": "lower(v.company)"}[sort]
     listing_sql = VACANCY_DETAILS + VACANCY_FILTER + f" ORDER BY {order}, v.id LIMIT %(limit)s OFFSET %(offset)s"
@@ -437,6 +442,12 @@ def save_vacancy_extras(conn, vacancy_id, payload: VacancyInput):
     fields = payload.model_dump(include=set(VacancyExtras.model_fields), exclude_unset=True)
     if "tags" in fields:
         fields["tags"] = list(dict.fromkeys(tag.strip().lower() for tag in fields["tags"] if tag.strip()))
+        old_tags = conn.execute("SELECT tags FROM vacancies WHERE id=%s", (vacancy_id,)).fetchone()[0]
+        for tag in sorted(fields["tags"]):
+            conn.execute("INSERT INTO vacancy_tags(name) VALUES (%s) ON CONFLICT DO NOTHING", (tag,))
+            archived = conn.execute("SELECT archived FROM vacancy_tags WHERE name=%s", (tag,)).fetchone()[0]
+            if archived and tag not in old_tags:
+                raise HTTPException(422, f"Метка «{tag}» архивирована.")
     if fields:
         assignments = sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(key)) for key in fields)
         conn.execute(sql.SQL("UPDATE vacancies SET {} WHERE id = %s").format(assignments),
@@ -461,7 +472,12 @@ def duplicate_vacancy(conn, vacancy, exclude=None):
 def create_vacancy(payload: VacancyInput, conn: DB):
     vacancy = payload.to_row()
     with conn.transaction():
-        if not insert_vacancy(conn, vacancy):
+        workspace.lock_tags(conn)
+        try:
+            inserted = insert_vacancy(conn, vacancy)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if not inserted:
             raise duplicate_vacancy(conn, vacancy)
         vacancy_id = conn.execute("SELECT id FROM vacancies WHERE url = %s", (vacancy.url,)).fetchone()[0]
         save_vacancy_extras(conn, vacancy_id, payload)
@@ -473,6 +489,14 @@ def edit_vacancy(vacancy_id: UUID, payload: VacancyInput, conn: DB):
     vacancy = payload.to_row()
     try:
         with conn.transaction():
+            workspace.lock_tags(conn)
+            current = conn.execute("SELECT track FROM vacancies WHERE id=%s FOR UPDATE", (vacancy_id,)).fetchone()
+            if current is None:
+                raise HTTPException(404, "Вакансия не найдена.")
+            try:
+                require_track(conn, vacancy.track, retained=current[0])
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
             updated = conn.execute(
                 """UPDATE vacancies SET title=%(title)s, company=%(company)s, url=%(url)s,
                       track=%(track)s, location=%(location)s, source=%(source)s, external_id=%(external_id)s,
@@ -508,7 +532,7 @@ LEFT JOIN LATERAL (
     SELECT min(due_at) AS next_due FROM application_items
     WHERE application_id = a.id AND completed_at IS NULL
 ) next_action ON true
-WHERE (%(track)s::career_track IS NULL OR v.track = %(track)s)
+WHERE (%(track)s::text IS NULL OR v.track = %(track)s)
   AND (%(status)s::application_status IS NULL OR a.status = %(status)s)
   AND (strpos(lower(v.title), lower(%(search)s)) > 0 OR strpos(lower(v.company), lower(%(search)s)) > 0)
   AND (%(start)s::timestamptz IS NULL OR next_due >= %(start)s::timestamptz)

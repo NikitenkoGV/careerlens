@@ -18,7 +18,7 @@ import psycopg
 from dotenv import load_dotenv
 from psycopg import errors
 
-TRACKS = {"data_analyst", "system_analyst", "database_admin", "other"}
+TRACK_CODE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 REQUIRED_COLUMNS = {"title", "company", "url", "track"}
 
 
@@ -118,8 +118,8 @@ def parse_row(row: dict[str, str | None]) -> VacancyRow:
         or parsed_url.username is not None or "\\" in url
     ):
         raise ValueError("поле url: укажите абсолютную ссылку HTTP или HTTPS")
-    if track not in TRACKS:
-        raise ValueError(f"поле track: допустимые значения — {', '.join(sorted(TRACKS))}")
+    if not TRACK_CODE.fullmatch(track):
+        raise ValueError("поле track: укажите код направления из справочника")
 
     salary_min = parse_salary(row.get("salary_min"), "salary_min")
     salary_max = parse_salary(row.get("salary_max"), "salary_max")
@@ -150,6 +150,9 @@ def parse_row(row: dict[str, str | None]) -> VacancyRow:
 
 
 def add_skill(conn: psycopg.Connection, name: str) -> int:
+    alias = conn.execute("SELECT skill_id FROM skill_aliases WHERE alias=%s", (name,)).fetchone()
+    if alias is not None:
+        return alias[0]
     inserted = conn.execute(
         "INSERT INTO skills (name) VALUES (%s) "
         "ON CONFLICT (name) DO NOTHING RETURNING id",
@@ -163,12 +166,19 @@ def add_skill(conn: psycopg.Connection, name: str) -> int:
     return existing[0]
 
 
+def require_track(conn, track: str, retained: str | None = None):
+    row = conn.execute("SELECT archived FROM career_tracks WHERE code=%s FOR SHARE", (track,)).fetchone()
+    if row is None or (row[0] and track != retained):
+        raise ValueError(f"Направление «{track}» отсутствует или архивировано.")
+
+
 def insert_vacancy(conn: psycopg.Connection, vacancy: VacancyRow) -> bool:
     """Insert one vacancy and its skills in a single transaction.
 
     Return False when a uniqueness constraint identifies an existing vacancy.
     """
     with conn.transaction():
+        require_track(conn, vacancy.track)
         inserted = conn.execute(
             """
             INSERT INTO vacancies (
@@ -209,14 +219,18 @@ def add_vacancy_skills(conn: psycopg.Connection, vacancy_id, vacancy: VacancyRow
     for name in vacancy.preferred_skills:
         requirements.setdefault(name, "preferred")
 
-    for name in sorted(requirements):
+    by_id = {}
+    for name, requirement in sorted(requirements.items()):
         skill_id = add_skill(conn, name)
+        if requirement == "required" or skill_id not in by_id:
+            by_id[skill_id] = requirement
+    for skill_id, requirement in sorted(by_id.items()):
         conn.execute(
             """
             INSERT INTO vacancy_skills (vacancy_id, skill_id, requirement)
             VALUES (%s, %s, %s)
             """,
-            (vacancy_id, skill_id, requirements[name]),
+            (vacancy_id, skill_id, requirement),
         )
 
 
@@ -274,6 +288,8 @@ def import_rows(csv_file: TextIO, conn: psycopg.Connection) -> ImportSummary:
                 summary.created += 1
             else:
                 summary.skipped += 1
+        except ValueError as exc:
+            summary.errors.append((number, str(exc)))
         except (errors.DataError, errors.IntegrityError) as exc:
             summary.errors.append((number, exc.diag.message_primary or "ошибка данных"))
     return summary
@@ -282,9 +298,12 @@ def import_rows(csv_file: TextIO, conn: psycopg.Connection) -> ImportSummary:
 def preview_rows(csv_file: TextIO, conn: psycopg.Connection) -> dict:
     vacancies = []
     issues = []
+    active = {row[0] for row in conn.execute("SELECT code FROM career_tracks WHERE NOT archived")}
     for number, result in csv_records(csv_file):
         if isinstance(result, str):
             issues.append((number, result))
+        elif result.track not in active:
+            issues.append((number, f"Направление «{result.track}» отсутствует или архивировано."))
         else:
             vacancies.append((number, result))
     urls = [row.url for _, row in vacancies]

@@ -118,3 +118,9 @@ summary { cursor: pointer; font-weight: 650; }
 #application-plan { display: grid; gap: 8px; }
 #application-plan:empty { display: none; }
 #editor-fields { display: grid; gap: 10px; }
+
+.workspace-table { background: var(--surface, #fff); border: 1px solid var(--line); border-radius: 12px; }
+.workspace-table th, .workspace-table td { min-width: 115px; max-width: 300px; vertical-align: top; overflow-wrap: anywhere; }
+.workspace-table td > div > button { display: block; margin-top: 6px; }
+.gap-row { margin-bottom: 8px; }
+button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft, #edf5f0); }
