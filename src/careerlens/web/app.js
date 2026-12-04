@@ -12,6 +12,7 @@ const statuses = {
   offer: "Оффер", rejected: "Отказ", withdrawn: "Отозван",
 };
 const views = {
+  today: ["Сегодня", "Сроки, просроченные действия и ближайшие интервью."],
   vacancies: ["Вакансии", "Сохраняй интересные предложения и планируй отклики."],
   applications: ["Отклики", "Отслеживай этапы и договорённости по каждой вакансии."],
   analytics: ["Аналитика", "Сравни требования к профессиям и результаты своих откликов."],
@@ -380,13 +381,144 @@ function renderAnalytics(data) {
   workspace.replaceChildren(metrics, activityChart(data.activity), panels);
 }
 
+function openAttemptItem(item) {
+  return openApplication({ id: item.vacancy_id, application_id: item.application_id || item.id, title: item.title });
+}
+
+function localDay(value, extraDays = 0) {
+  const result = value ? new Date(value + "T00:00:00") : new Date();
+  result.setHours(0, 0, 0, 0);
+  result.setDate(result.getDate() + extraDays);
+  return result;
+}
+
+const itemKinds = { task: "Задача", interview: "Интервью", note: "Заметка" };
+const showTime = (date) => date ? dateTime.format(new Date(date)) : "—";
+
+function renderToday(data) {
+  const now = new Date();
+  const tomorrow = localDay(null, 1);
+  const groups = [
+    ["Просрочено", []], ["До конца дня", []], ["Следующие 6 дней", []],
+  ];
+  for (const item of data.items) {
+    const due = new Date(item.due_at);
+    groups[due < now ? 0 : due < tomorrow ? 1 : 2][1].push(item);
+  }
+  workspace.replaceChildren();
+  const panels = el("div", "", "today-panels");
+  for (const [label, items] of groups) {
+    const panel = el("section", "", "panel");
+    panel.append(el("h2", label));
+    if (!items.length) panel.append(el("p", "Действий нет.", "muted"));
+    for (const item of items) {
+      const row = el("article", "", "agenda-row");
+      row.append(el("strong", item.text), el("p", itemKinds[item.kind] + " · " + showTime(item.due_at), "muted"));
+      row.append(button(item.title + " · " + item.company, () => openAttemptItem(item)));
+      panel.append(row);
+    }
+    panels.append(panel);
+  }
+  workspace.append(panels);
+  if (data.has_more) workspace.append(el("p", "Показаны ближайшие 200 действий.", "muted"));
+}
+
+function boardTransition(item) {
+  const row = el("div", "", "card-actions");
+  const select = el("select");
+  select.setAttribute("aria-label", "Следующий статус для " + item.title);
+  options(select, { "": "Следующий статус", ...Object.fromEntries(
+    item.allowed_statuses.map((status) => [status, statuses[status]])) });
+  const control = button("Перевести", async () => {
+    control.disabled = true;
+    select.disabled = true;
+    try {
+      await api("/applications/" + item.id + "/status", {
+        method: "PATCH", json: { status: select.value, version: item.version },
+      });
+      notify("Статус обновлён.");
+      refresh();
+    } catch (error) {
+      notify(error.message, true);
+      select.disabled = false;
+      control.disabled = false;
+      refresh();
+    }
+  });
+  control.disabled = true;
+  select.addEventListener("change", () => { control.disabled = !select.value; });
+  row.append(select, control);
+  return row;
+}
+
+function renderAttempts(data) {
+  workspace.replaceChildren();
+  if (!data.items.length) {
+    workspace.append(el("p", "Откликов по этим фильтрам нет. Создай отклик из карточки вакансии.", "empty"));
+    return;
+  }
+  if (byId("attempt-layout").value === "board") {
+    const board = el("div", "", "attempt-board");
+    board.setAttribute("aria-label", "Доска откликов");
+    for (const [status, label] of Object.entries(statuses)) {
+      if (byId("status-filter").value && status !== byId("status-filter").value) continue;
+      const column = el("section", "", "panel board-column");
+      column.append(el("h3", label));
+      for (const item of data.items.filter((row) => row.status === status)) {
+        const card = el("article", "", "agenda-row");
+        card.append(el("strong", item.title), el("p", item.company, "muted"));
+        if (item.next_due) card.append(el("small", showTime(item.next_due)));
+        card.append(button("Открыть отклик", () => openAttemptItem(item)));
+        if (item.allowed_statuses.length) card.append(boardTransition(item));
+        column.append(card);
+      }
+      board.append(column);
+    }
+    workspace.append(board);
+  } else {
+    const wrap = el("div", "", "chart-scroll");
+    const table = el("table", "", "activity-table");
+    const head = table.createTHead().insertRow();
+    for (const entry of ["Вакансия", "Компания", "Этап", "Следующее действие", ""]) head.append(el("th", entry));
+    const body = table.createTBody();
+    for (const item of data.items) {
+      const row = body.insertRow();
+      for (const value of [item.title, item.company, statuses[item.status], showTime(item.next_due)]) {
+        row.insertCell().textContent = value;
+      }
+      row.insertCell().append(button("Открыть", () => openAttemptItem(item)));
+    }
+    wrap.append(table);
+    workspace.append(wrap);
+  }
+  const pager = el("div", "", "pagination");
+  const back = button("← Назад", () => { offset -= pageSize; refresh(); });
+  const next = button("Далее →", () => { offset += pageSize; refresh(); });
+  back.disabled = offset === 0;
+  next.disabled = offset + pageSize >= data.total;
+  pager.append(back, el("span", (offset + 1) + "–" + (offset + data.items.length) + " из " + data.total), next);
+  workspace.append(pager);
+}
+
 async function refresh() {
   const requestId = ++identity;
   workspace.setAttribute("aria-busy", "true");
   const params = new URLSearchParams();
   if (byId("track").value) params.set("track", byId("track").value);
   let endpoint = "/vacancies";
-  if (view === "analytics") {
+  if (view === "today") {
+    endpoint = "/today";
+    params.set("before", localDay(null, 7).toISOString());
+  } else if (view === "applications") {
+    endpoint = "/applications";
+    params.set("limit", pageSize);
+    params.set("offset", offset);
+    for (const [param, id] of [["search", "search"], ["status", "status-filter"]]) {
+      if (byId(id).value) params.set(param, byId(id).value);
+    }
+    if (byId("due-from").value) params.set("due_from", localDay(byId("due-from").value).toISOString());
+    if (byId("due-to").value) params.set("due_before", localDay(byId("due-to").value, 1).toISOString());
+  } else if (view === "analytics") {
     endpoint = "/analytics/overview";
     if (byId("from-date").value) params.set("from", byId("from-date").value);
     if (byId("to-date").value) params.set("to", byId("to-date").value);
@@ -399,19 +531,17 @@ async function refresh() {
     params.set("limit", pageSize);
     params.set("offset", offset);
     if (byId("search").value) params.set("search", byId("search").value);
-    if (view === "applications") {
-      params.set("tracked", "true");
-      if (byId("status-filter").value) params.set("status", byId("status-filter").value);
-    }
   }
   try {
     const data = await api(endpoint + "?" + params);
     if (requestId !== identity) return;
-    if (view === "analytics") renderAnalytics(data);
+    if (view === "today") renderToday(data);
+    else if (view === "analytics") renderAnalytics(data);
     else if (!data.items.length && data.total && offset) {
       offset = Math.floor((data.total - 1) / pageSize) * pageSize;
       return refresh();
-    } else renderVacancies(data);
+    } else if (view === "applications") renderAttempts(data);
+    else renderVacancies(data);
   } catch (error) {
     if (requestId === identity) workspace.replaceChildren(el("p", error.message, "empty"));
   } finally {
@@ -431,11 +561,13 @@ function switchView(next) {
   }
   byId("page-title").textContent = views[view][0];
   byId("page-description").textContent = views[view][1];
+  byId("toolbar").hidden = view === "today";
   byId("search-group").hidden = view === "analytics";
   byId("status-group").hidden = view !== "applications";
   for (const node of document.querySelectorAll(".period")) node.hidden = view !== "analytics";
   byId("archive-group").hidden = view !== "vacancies";
-  for (const node of document.querySelectorAll(".list-filter")) node.hidden = view === "analytics";
+  for (const node of document.querySelectorAll(".list-filter")) node.hidden = view !== "vacancies";
+  for (const node of document.querySelectorAll(".attempt-filter")) node.hidden = view !== "applications";
   workspace.replaceChildren(el("p", "Загрузка…", "empty"));
   refresh();
 }
@@ -492,8 +624,104 @@ async function deleteVacancy(item) {
   }
 }
 
+let applicationVersion = null;
+const editor = byId("attempt-editor");
+const editorForm = byId("attempt-editor-form");
+let saveEditor = null;
+
+function editorField(label, name, type, value = "", limit = 0, required = false) {
+  const row = el("label", label);
+  const field = el(type === "textarea" ? "textarea" : type === "select" ? "select" : "input");
+  field.name = name;
+  if (field.tagName === "SELECT") options(field, statuses);
+  else if (field.tagName === "INPUT") field.type = type;
+  field.value = value || "";
+  field.required = required;
+  if (limit) field.maxLength = limit;
+  row.append(field);
+  return row;
+}
+
+function editAttempt(title, fields, action) {
+  byId("editor-title").textContent = title;
+  byId("editor-fields").replaceChildren(...fields);
+  formError(editorForm);
+  saveEditor = action;
+  editor.showModal();
+}
+
+onSubmit(editorForm, async () => {
+  await saveEditor(Object.fromEntries(new FormData(editorForm)));
+  editor.close();
+  await openApplication(vacancyForApplication);
+  refresh();
+});
+
+function showApplicationPlan(item, data) {
+  const root = byId("application-plan");
+  const prefix = "/applications/" + data.id;
+  const actions = el("div", "", "card-actions");
+  function editItem(kind, entry = null) {
+    const fields = [editorField("Текст", "text", "textarea", entry?.text, 2000, true)];
+    if (kind !== "note") fields.push(editorField("Дата и время", "due_at", "datetime-local",
+      entry?.due_at ? inputDate(entry.due_at) : "", 0, true));
+    editAttempt(itemKinds[kind], fields, (values) => api(prefix + "/items" + (entry ? "/" + entry.id : ""), {
+      method: entry ? "PUT" : "POST", json: { kind, text: values.text,
+        due_at: values.due_at ? new Date(values.due_at).toISOString() : null },
+    }));
+  }
+  for (const [kind, label] of [["task", "Новая задача"], ["interview", "Интервью"], ["note", "Заметка"]]) {
+    actions.append(button(label, () => editItem(kind)));
+  }
+  actions.append(button("Контакт и резюме", () => editAttempt("Контакт и резюме", [
+    editorField("Контакт", "contact", "textarea", data.contact, 2000),
+    editorField("Версия резюме", "resume_label", "text", data.resume_label, 160),
+  ], (values) => api(prefix + "/profile", { method: "PATCH", json: values }))));
+  root.replaceChildren(el("h3", "Работа по отклику"), actions);
+  if (data.resume_label) root.append(el("p", "Резюме: " + data.resume_label, "muted"));
+  if (data.contact) root.append(el("p", data.contact, "vacancy-text"));
+  for (const entry of data.items) {
+    const row = el("article", "", "agenda-row");
+    const label = itemKinds[entry.kind] + (entry.due_at ? " · " + showTime(entry.due_at) : "");
+    row.append(el("small", label + (entry.completed_at ? " · завершено" : "")), el("p", entry.text, "vacancy-text"));
+    const controls = el("div", "", "card-actions");
+    controls.append(button("Изменить", () => editItem(entry.kind, entry)));
+    if (entry.kind !== "note") {
+      const done = button(entry.completed_at ? "Снова открыть" : "Завершить", async () => {
+        done.disabled = true;
+        try {
+          await api(prefix + "/items/" + entry.id, { method: "PATCH", json: { completed: !entry.completed_at } });
+          await openApplication(item);
+          refresh();
+        } catch (error) {
+          formError(applicationForm, error.message);
+          done.disabled = false;
+        }
+      });
+      controls.append(done);
+    }
+    row.append(controls);
+    root.append(row);
+  }
+  if (data.attempts.length > 1 || data.allowed_statuses.length === 0) {
+    const attempts = el("div", "", "card-actions");
+    for (const [index, attempt] of [...data.attempts].reverse().entries()) {
+      const control = button("Попытка " + (index + 1) + " · " + statuses[attempt.status],
+        () => openApplication({ ...item, application_id: attempt.id }));
+      control.disabled = attempt.id === data.id;
+      attempts.append(control);
+    }
+    if (data.attempts.every((attempt) => ["offer", "rejected", "withdrawn"].includes(attempt.status))) {
+      attempts.append(button("Новая попытка", () => openApplication({ ...item, application_id: null })));
+    }
+    root.prepend(attempts);
+  }
+}
+
 async function openApplication(item) {
   vacancyForApplication = item;
+  applicationVersion = null;
+  byId("application-plan").replaceChildren();
   applicationForm.reset();
   formError(applicationForm);
   const history = byId("history");
@@ -505,21 +733,46 @@ async function openApplication(item) {
   submit.hidden = Boolean(item.application_id);
   history.replaceChildren(el("p", item.application_id ? "Загрузка истории…" : "Первый статус — «Сохранён».", "muted"));
   const dialog = byId("application-dialog");
-  dialog.showModal();
+  if (!dialog.open) dialog.showModal();
   if (!item.application_id) return;
   const request = Symbol();
   dialog.historyRequest = request;
   try {
     const data = await api("/applications/" + item.application_id);
     if (!dialog.open || dialog.historyRequest !== request || vacancyForApplication !== item) return;
+    applicationVersion = data.version;
+    showApplicationPlan(item, data);
     const events = el("ul", "", "events");
     for (const event of data.events) {
       const row = el("li");
       row.append(el("strong", statuses[event.to_status]), el("small", " · " + dateTime.format(new Date(event.changed_at))));
+      row.append(el("small", " · внесено " + showTime(event.recorded_at)));
       if (event.note) row.append(el("p", event.note));
+      row.append(button("Исправить событие", () => editAttempt("Исправление события", [
+        editorField("Статус", "status", "select", event.to_status),
+        editorField("Фактическое время", "occurred_at", "datetime-local", inputDate(event.changed_at), 0, true),
+        editorField("Заметка", "note", "textarea", event.note, 2000),
+        editorField("Причина исправления", "reason", "text", "", 500, true),
+      ], (values) => api("/applications/" + data.id + "/events/" + event.id, {
+        method: "PATCH", json: { ...values, version: data.version,
+          occurred_at: values.occurred_at === inputDate(event.changed_at) ? event.changed_at
+            : new Date(values.occurred_at).toISOString() },
+      }))));
       events.append(row);
     }
     history.replaceChildren(el("h3", "История этапов"), events);
+    if (data.revisions.length) {
+      const audit = el("details");
+      audit.append(el("summary", "Журнал исправлений · " + data.revisions.length));
+      for (const revision of data.revisions) {
+        const before = revision.previous;
+        const after = revision.replacement;
+        audit.append(el("p", showTime(revision.recorded_at) + " · " + revision.reason),
+          el("small", "Было: " + statuses[before.to_status] + " · " + showTime(before.changed_at) + (before.note ? " · " + before.note : "")),
+          el("p", "Стало: " + statuses[after.to_status] + " · " + showTime(after.changed_at) + (after.note ? " · " + after.note : "")));
+      }
+      history.append(audit);
+    }
     const select = applicationForm.elements.status;
     select.replaceChildren();
     for (const state of data.allowed_statuses) select.add(new Option(statuses[state], state));
@@ -533,11 +786,13 @@ async function openApplication(item) {
 onSubmit(applicationForm, async () => {
   const item = vacancyForApplication;
   const note = applicationForm.elements.note.value.trim() || null;
+  const inputTime = applicationForm.elements.occurred_at.value;
+  const occurred_at = inputTime ? new Date(inputTime).toISOString() : null;
   if (item.application_id) {
     await api("/applications/" + item.application_id + "/status",
-      { method: "PATCH", json: { status: applicationForm.elements.status.value, note } });
+      { method: "PATCH", json: { status: applicationForm.elements.status.value, note, occurred_at, version: applicationVersion } });
   } else {
-    await api("/applications", { method: "POST", json: { vacancy_id: item.id, note } });
+    await api("/applications", { method: "POST", json: { vacancy_id: item.id, note, occurred_at } });
   }
   byId("application-dialog").close();
   notify(item.application_id ? "Статус обновлён." : "Отклик создан.");
@@ -642,7 +897,7 @@ for (const id of ["from-date", "to-date"]) {
   byId(id).addEventListener("change", () => { byId("period-preset").value = "custom"; });
 }
 byId("reset-filters").addEventListener("click", () => {
-  for (const id of ["search", "track", "status-filter", "skill-filter", "from-date", "to-date"]) byId(id).value = "";
+  for (const id of ["search", "track", "status-filter", "skill-filter", "from-date", "to-date", "due-from", "due-to"]) byId(id).value = "";
   byId("sort").value = "recent";
   byId("period-preset").value = "all";
   byId("has-salary").checked = false;
@@ -651,7 +906,7 @@ byId("reset-filters").addEventListener("click", () => {
   offset = 0;
   refresh();
 });
-for (const id of ["track", "status-filter", "from-date", "to-date", "sort", "has-salary", "skill-filter", "favorite-filter", "archive-filter"]) {
+for (const id of ["track", "status-filter", "from-date", "to-date", "sort", "has-salary", "skill-filter", "favorite-filter", "archive-filter", "attempt-layout", "due-from", "due-to"]) {
   byId(id).addEventListener("change", () => { offset = 0; refresh(); });
 }
 refresh();

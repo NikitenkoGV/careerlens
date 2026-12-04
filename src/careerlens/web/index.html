@@ -12,6 +12,7 @@
     <a class="brand" href="/">Career<span>Lens</span></a>
     <p class="brand-caption">Мой поиск работы</p>
     <nav aria-label="Разделы">
+      <button type="button" class="nav-button" data-view="today">Сегодня</button>
       <button type="button" class="nav-button active" data-view="vacancies" aria-current="page">Вакансии</button>
       <button type="button" class="nav-button" data-view="applications">Отклики</button>
       <button type="button" class="nav-button" data-view="analytics">Аналитика</button>
@@ -30,7 +31,7 @@
       </div>
     </header>
     <p role="status" id="notice" hidden></p>
-    <div class="toolbar">
+    <div class="toolbar" id="toolbar">
       <label id="search-group">Поиск
         <input id="search" type="search" placeholder="Должность, компания, город" maxlength="100">
       </label>
@@ -40,6 +41,11 @@
       <label id="status-group" hidden>Статус
         <select id="status-filter"><option value="">Все статусы</option></select>
       </label>
+      <label class="attempt-filter" hidden>Вид
+        <select id="attempt-layout"><option value="table">Таблица</option><option value="board">Доска</option></select>
+      </label>
+      <label class="attempt-filter" hidden>Следующее действие с <input type="date" id="due-from"></label>
+      <label class="attempt-filter" hidden>Следующее действие по <input type="date" id="due-to"></label>
       <label class="list-filter">Навык <input id="skill-filter" type="search" maxlength="100" placeholder="Например, SQL" list="catalog-names"></label>
       <datalist id="catalog-names"></datalist>
       <label class="list-filter">Сортировка
@@ -112,12 +118,23 @@
     <form id="application-form">
       <div class="dialog-header"><h2 id="application-title">Отклик</h2><button type="button" data-close aria-label="Закрыть">×</button></div>
       <div id="history"></div>
+      <div id="application-plan"></div>
       <div id="transition-fields">
         <label id="transition-label">Следующий статус<select name="status"></select></label>
+        <label>Когда произошло <input type="datetime-local" name="occurred_at"></label>
         <label>Заметка<textarea name="note" rows="3" maxlength="2000" placeholder="Что произошло или о чём договорились"></textarea></label>
       </div>
       <p class="form-error" role="alert" hidden></p>
       <div class="dialog-actions"><button type="button" data-close>Закрыть</button><button type="submit" class="primary">Сохранить</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="attempt-editor">
+    <form id="attempt-editor-form">
+      <div class="dialog-header"><h2 id="editor-title"></h2><button type="button" data-close aria-label="Закрыть">×</button></div>
+      <div id="editor-fields"></div>
+      <p class="form-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button type="button" data-close>Отмена</button><button type="submit" class="primary">Сохранить</button></div>
     </form>
   </dialog>
 

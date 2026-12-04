@@ -19,7 +19,8 @@ new_applications AS (
            now() - interval '8 days', now() - s.age
     FROM demo d JOIN steps s USING (stage)
     JOIN vacancies v ON v.url = 'https://jobs.example.invalid/' || d.path AND v.source = 'sample'
-    ON CONFLICT (vacancy_id) DO NOTHING
+    WHERE NOT EXISTS (SELECT 1 FROM applications a WHERE a.vacancy_id = v.id)
+    ON CONFLICT DO NOTHING
     RETURNING id, vacancy_id
 )
 INSERT INTO application_events (application_id, from_status, to_status, changed_at, note)
