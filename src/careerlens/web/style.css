@@ -124,3 +124,16 @@ summary { cursor: pointer; font-weight: 650; }
 .workspace-table td > div > button { display: block; margin-top: 6px; }
 .gap-row { margin-bottom: 8px; }
 button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft, #edf5f0); }
+
+.button-link { display: inline-block; font: inherit; color: var(--text); background: var(--surface, #fff);
+  text-decoration: none; padding: 8px 12px; border: 1px solid var(--line); border-radius: 9px; }
+.button-link:hover { border-color: var(--accent); }
+.bare-link { border: 0; background: transparent; padding: 3px 0; text-align: left; color: var(--accent);
+  text-decoration: underline; text-underline-offset: 3px; white-space: normal; overflow-wrap: anywhere; }
+.analytics-period { margin-bottom: 12px; }
+.metrics { grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); }
+.report-panels > * { min-width: 0; }
+.salary-panel { display: grid; align-content: start; gap: 8px; }
+.salary-panel .panel { padding: 8px 0; border: 0; }
+#analytics-details-dialog { width: min(94vw, 880px); }
+#drill-content { display: grid; gap: 8px; margin-top: 12px; }

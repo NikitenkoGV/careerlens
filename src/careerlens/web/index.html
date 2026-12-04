@@ -70,6 +70,8 @@
       <label class="list-filter">Подборка <select id="saved-view"><option value="">Выбрать</option></select></label>
       <button class="list-filter" id="save-view" type="button">Сохранить подборку</button>
       <button class="list-filter" id="delete-view" type="button" disabled>Удалить подборку</button>
+      <a id="vacancy-export" class="button-link list-filter" href="/api/v1/vacancies/export" download>Вакансии CSV</a>
+      <a id="analytics-export" class="button-link period" href="/api/v1/analytics/export" download hidden>Отчёт CSV</a>
       <button id="reset-filters" type="button">Сбросить</button>
     </div>
 
@@ -77,6 +79,14 @@
       <p class="empty">Загрузка…</p>
     </section>
   </main>
+
+  <dialog id="analytics-details-dialog" aria-labelledby="drill-title">
+    <div class="dialog-header">
+      <h2 id="drill-title">Детализация</h2>
+      <button type="button" data-close aria-label="Закрыть">×</button>
+    </div>
+    <div id="drill-content" aria-live="polite"></div>
+  </dialog>
 
   <dialog id="vacancy-dialog">
     <form id="vacancy-form">
