@@ -423,6 +423,34 @@ function renderToday(data) {
   if (data.has_more) workspace.append(el("p", "Показаны ближайшие 200 действий.", "muted"));
 }
 
+function boardTransition(item) {
+  const row = el("div", "", "card-actions");
+  const select = el("select");
+  select.setAttribute("aria-label", "Следующий статус для " + item.title);
+  options(select, { "": "Следующий статус", ...Object.fromEntries(
+    item.allowed_statuses.map((status) => [status, statuses[status]])) });
+  const control = button("Перевести", async () => {
+    control.disabled = true;
+    select.disabled = true;
+    try {
+      await api("/applications/" + item.id + "/status", {
+        method: "PATCH", json: { status: select.value, version: item.version },
+      });
+      notify("Статус обновлён.");
+      refresh();
+    } catch (error) {
+      notify(error.message, true);
+      select.disabled = false;
+      control.disabled = false;
+      refresh();
+    }
+  });
+  control.disabled = true;
+  select.addEventListener("change", () => { control.disabled = !select.value; });
+  row.append(select, control);
+  return row;
+}
+
 function renderAttempts(data) {
   workspace.replaceChildren();
   if (!data.items.length) {
@@ -441,6 +469,7 @@ function renderAttempts(data) {
         card.append(el("strong", item.title), el("p", item.company, "muted"));
         if (item.next_due) card.append(el("small", showTime(item.next_due)));
         card.append(button("Открыть отклик", () => openAttemptItem(item)));
+        if (item.allowed_statuses.length) card.append(boardTransition(item));
         column.append(card);
       }
       board.append(column);
@@ -725,7 +754,9 @@ async function openApplication(item) {
         editorField("Заметка", "note", "textarea", event.note, 2000),
         editorField("Причина исправления", "reason", "text", "", 500, true),
       ], (values) => api("/applications/" + data.id + "/events/" + event.id, {
-        method: "PATCH", json: { ...values, occurred_at: new Date(values.occurred_at).toISOString(), version: data.version },
+        method: "PATCH", json: { ...values, version: data.version,
+          occurred_at: values.occurred_at === inputDate(event.changed_at) ? event.changed_at
+            : new Date(values.occurred_at).toISOString() },
       }))));
       events.append(row);
     }

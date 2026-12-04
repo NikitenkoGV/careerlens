@@ -277,6 +277,7 @@ class AttemptListItem(ApplicationOut):
     company: str
     track: Track
     next_due: datetime | None
+    allowed_statuses: list[Status]
 
 
 class ApplicationPage(BaseModel):
@@ -520,6 +521,8 @@ def list_applications(conn: DB, track: Track | None = None, status: Status | Non
                       search: str = Query("", max_length=100), limit: int = Query(24, ge=1, le=100),
                       offset: int = Query(0, ge=0), due_from: AwareDatetime | None = None,
                       due_before: AwareDatetime | None = None):
+    if due_from and due_before and due_from >= due_before:
+        raise HTTPException(422, "Конец периода должен быть позже его начала.")
     params = dict(track=track, status=status, search=search.strip(), limit=limit, offset=offset,
                   start=due_from, end=due_before)
     with conn.transaction():
@@ -528,7 +531,7 @@ def list_applications(conn: DB, track: Track | None = None, status: Status | Non
         rows = select(conn, "SELECT a.*, v.title, v.company, v.track, next_due " + ATTEMPT_LIST
                       + " ORDER BY next_due NULLS LAST, a.updated_at DESC, a.id LIMIT %(limit)s OFFSET %(offset)s",
                       params).fetchall()
-    return dict(items=rows, total=total)
+    return dict(items=[{**row, "allowed_statuses": TRANSITIONS[row["status"]]} for row in rows], total=total)
 
 
 def event_time(value: datetime | None) -> datetime:
@@ -626,8 +629,9 @@ def correct_event(application_id: UUID, event_id: int, payload: EventEdit, conn:
             target = next((event for event in events if event["id"] == event_id), None)
             if target is None:
                 raise HTTPException(404, "Событие не найдено.")
-            snapshot = lambda event: dict(to_status=event["to_status"], from_status=event["from_status"],
-                                          changed_at=event["changed_at"].isoformat(), note=event["note"])
+            def snapshot(event):
+                return dict(to_status=event["to_status"], from_status=event["from_status"],
+                            changed_at=event["changed_at"].isoformat(), note=event["note"])
             previous = snapshot(target)
             target.update(to_status=payload.status, changed_at=happened, note=payload.note)
             state, applied = None, None
