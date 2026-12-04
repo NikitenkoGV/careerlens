@@ -220,7 +220,7 @@ def add_vacancy_skills(conn: psycopg.Connection, vacancy_id, vacancy: VacancyRow
         requirements.setdefault(name, "preferred")
 
     by_id = {}
-    for name, requirement in requirements.items():
+    for name, requirement in sorted(requirements.items()):
         skill_id = add_skill(conn, name)
         if requirement == "required" or skill_id not in by_id:
             by_id[skill_id] = requirement

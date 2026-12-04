@@ -42,7 +42,7 @@ def exercise_api(dsn):
         def call(method, route, expected=200, **kwargs):
             result = client.request(method, "/api/v1" + route, **kwargs)
             assert result.status_code == expected, (method, route, result.status_code, result.text)
-            return result.json()
+            return result.json() if result.content else None
 
         initial = call("GET", "/vacancies")["total"]
         csv = b"title,company,url,track\nNew,Demo,https://example.test/ci,data_analyst\nBad,Demo,fail,data_analyst\n"
@@ -112,6 +112,31 @@ def exercise_api(dsn):
         call("PATCH", path + "/flags", json={"archived": False})
         assert call("GET", path)["favorite"] and call("GET", path)["archived_at"] is None
         assert call("GET", "/analytics/overview")["vacancies_count"] == initial + 1
+        catalog = call("GET", "/skills")
+        pg = next(item for item in catalog if item["name"] == "postgresql")
+        assert "postgres" in pg["aliases"] and len(catalog) >= 347
+        assert call("POST", "/skills", 201, json={"name": "Postgres"})["id"] == pg["id"]
+        call("PUT", "/tracks/qa", json={"name": "Тестирование"})
+        call("PUT", path, json={**payload, "track": "qa", "required_skills": ["Postgres", "SQL"],
+                               "preferred_skills": ["postgresql"], "tags": ["sql"]})
+        assert call("GET", "/vacancies", params={"skill": "postgres", "track": "qa"})["total"] == 1
+        assert call("GET", path)["preferred_skills"] == []
+        call("PUT", "/tracks/qa", json={"name": "QA", "archived": True})
+        assert call("GET", path)["track"] == "qa"
+        call("POST", "/vacancies", 422, json={**payload, "url": "https://example.test/archived", "track": "qa"})
+        assert call("PUT", "/tags", params={"previous": "sql"}, json={"name": "Базы"})["name"] == "базы"
+        assert call("GET", path)["tags"] == ["базы"]
+        assert call("GET", "/vacancies", params={"tag": "базы"})["total"] == 1
+        call("PUT", f"/skills/{pg['id']}/profile", json={"level": "practical", "note": "Практика"})
+        call("PUT", f"/skills/{pg['id']}/learning", json={"priority": "high", "progress": "active"})
+        compare = call("GET", "/comparison", params={"ids": vacancy["id"]})[0]
+        assert compare["required"] == {"matched": 1, "total": 2, "percent": 50}
+        assert compare["preferred"]["percent"] is None
+        call("DELETE", f"/skills/{pg['id']}/profile", 204)
+        assert any(item["name"] == "postgresql" for item in call("GET", "/skills/gaps", params={"track": "qa"}))
+        view = call("POST", "/saved-views", 201, json={"name": "SQL в QA", "filters": {"track": "qa", "layout": "table"}})
+        assert call("GET", "/saved-views")[0] == view
+
 
 
 def main():
@@ -132,17 +157,28 @@ def main():
                 created.append(name)
             fresh_dsn, legacy_dsn, restored_dsn = [make_conninfo(admin_dsn, dbname=name) for name in databases]
             with psycopg.connect(fresh_dsn, autocommit=True) as fresh, psycopg.connect(legacy_dsn, autocommit=True) as legacy:
-                from careerlens.importer import import_csv
+                from careerlens.importer import csv_records
 
-                assert len(migrate(fresh, MIGRATIONS)) >= 2
+                assert len(migrate(fresh, MIGRATIONS)) >= 5
                 with TemporaryDirectory() as baseline:
-                    for migration in sorted(MIGRATIONS.glob("*.sql"))[:2]:
+                    for migration in sorted(MIGRATIONS.glob("*.sql"))[:3]:
                         copy2(migration, baseline)
-                    assert len(migrate(legacy, Path(baseline))) == 2
-                assert import_csv(SAMPLE, legacy).created == 6
+                    assert len(migrate(legacy, Path(baseline))) == 3
+                with SAMPLE.open(encoding="utf-8") as fixture:
+                    for _, row in csv_records(fixture):
+                        legacy.execute("""INSERT INTO vacancies (title,company,url,track,source,tags)
+                                          VALUES (%s,%s,%s,%s,%s,ARRAY['стажировка'])""",
+                                       (row.title, row.company, row.url, row.track, row.source))
+                legacy.execute("INSERT INTO skills(name) VALUES ('postgres'), ('postgresql')")
+                legacy.execute("""INSERT INTO vacancy_skills(vacancy_id,skill_id,requirement)
+                    SELECT vacancies.id, skills.id,
+                      (CASE WHEN skills.name='postgres' THEN 'required' ELSE 'preferred' END)::skill_requirement
+                    FROM vacancies CROSS JOIN skills WHERE vacancies.url LIKE '%da-001'""")
                 legacy.execute(Path("data/demo-applications.sql").read_text())
                 before = records(legacy)
-                assert migrate(legacy, MIGRATIONS) == ["003_application_workspace.sql"]
+                assert migrate(legacy, MIGRATIONS) == ["004_skills_workspace.sql", "005_skill_catalog.sql"]
+                assert legacy.execute("""SELECT s.name, vs.requirement FROM vacancy_skills vs
+                    JOIN skills s ON s.id=vs.skill_id""").fetchall() == [("postgresql", "required")]
                 assert not migrate(legacy, MIGRATIONS)
                 after = records(legacy)
                 for table in ("applications", "application_events"):
@@ -163,7 +199,7 @@ def main():
                     with psycopg.connect(restored_dsn, autocommit=True) as restored:
                         assert records(restored) == records(legacy)
                         assert not migrate(restored, MIGRATIONS)
-            print("Clean schema, 1.2 upgrade, CSV, attempt history, agenda and backup restoration verified.")
+            print("Clean schema, 1.3 upgrade, preserved skill links, profile, comparison, filters and backup restoration verified.")
         finally:
             for name in created:
                 admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))

@@ -258,6 +258,8 @@ def save_tag(payload: TagInput, conn: DB, previous: str | None = Query(None, max
         if name != previous:
             conn.execute("UPDATE vacancies SET tags=array_replace(tags,%s,%s) WHERE %s=ANY(tags)",
                          (previous, name, previous))
+            conn.execute("""UPDATE saved_views SET filters=jsonb_set(filters, '{tag}', to_jsonb(%s::text))
+                            WHERE filters ->> 'tag' = %s""", (name, previous))
         return result
 
 

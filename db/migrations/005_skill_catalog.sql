@@ -373,4 +373,7 @@ GROUP BY v.vacancy_id, a.skill_id
 ON CONFLICT (vacancy_id, skill_id) DO UPDATE SET requirement =
     CASE WHEN vacancy_skills.requirement = 'required' THEN vacancy_skills.requirement ELSE excluded.requirement END;
 
+DELETE FROM vacancy_skills v USING skills s, skill_aliases a
+WHERE v.skill_id=s.id AND s.name=a.alias;
+
 DELETE FROM skills USING skill_aliases WHERE skills.name = skill_aliases.alias;
