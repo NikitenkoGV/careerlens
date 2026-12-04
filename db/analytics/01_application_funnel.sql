@@ -4,7 +4,7 @@ WITH filters AS (
     SELECT
         CURRENT_DATE - 30 AS from_date,
         CURRENT_DATE AS to_date,
-        NULL::career_track AS track
+        NULL::text AS track
 ),
 stages(status, sort_order) AS (
     VALUES

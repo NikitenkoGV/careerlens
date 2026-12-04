@@ -4,7 +4,7 @@ WITH filters AS (
     SELECT
         CURRENT_DATE - 30 AS from_date,
         CURRENT_DATE AS to_date,
-        'system_analyst'::career_track AS track
+        'system_analyst'::text AS track
 ),
 vacancy_count AS (
     SELECT COUNT(*) AS total

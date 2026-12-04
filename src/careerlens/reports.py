@@ -4,7 +4,7 @@ COUNTS = """
 WITH cohort AS (
     SELECT a.id, a.applied_at
     FROM applications a JOIN vacancies v ON v.id = a.vacancy_id
-    WHERE (%(track)s::career_track IS NULL OR v.track = %(track)s)
+    WHERE (%(track)s::text IS NULL OR v.track = %(track)s)
       AND a.applied_at >= %(start)s AND a.applied_at < %(end)s
 ), milestones AS (
     SELECT c.id, c.applied_at,
@@ -30,14 +30,14 @@ SELECT count(*) AS vacancies_count,
        count(*) FILTER (WHERE salary_min IS NOT NULL OR salary_max IS NOT NULL) AS salary_count
 FROM vacancies
 WHERE created_at >= %(start)s AND created_at < %(end)s
-  AND (%(track)s::career_track IS NULL OR track = %(track)s)
+  AND (%(track)s::text IS NULL OR track = %(track)s)
 """
 
 SKILLS = """
 WITH selected AS (
     SELECT id FROM vacancies
     WHERE created_at >= %(start)s AND created_at < %(end)s
-      AND (%(track)s::career_track IS NULL OR track = %(track)s)
+      AND (%(track)s::text IS NULL OR track = %(track)s)
 )
 SELECT s.name, count(*) AS mentions,
        count(*) FILTER (WHERE vs.requirement = 'required') AS required,
@@ -53,7 +53,7 @@ CURRENT_STATUSES = """
 SELECT a.status, count(*) AS count
 FROM applications a JOIN vacancies v ON v.id = a.vacancy_id
 WHERE a.created_at >= %(start)s AND a.created_at < %(end)s
-  AND (%(track)s::career_track IS NULL OR v.track = %(track)s)
+  AND (%(track)s::text IS NULL OR v.track = %(track)s)
 GROUP BY a.status
 ORDER BY a.status
 """
@@ -63,12 +63,12 @@ WITH events AS (
     SELECT (created_at AT TIME ZONE 'UTC')::date AS day, 1 AS saved, 0 AS sent
     FROM vacancies
     WHERE created_at >= %(chart_start)s AND created_at < %(end)s
-      AND (%(track)s::career_track IS NULL OR track = %(track)s)
+      AND (%(track)s::text IS NULL OR track = %(track)s)
     UNION ALL
     SELECT (a.applied_at AT TIME ZONE 'UTC')::date, 0, 1
     FROM applications a JOIN vacancies v ON v.id = a.vacancy_id
     WHERE a.applied_at >= %(chart_start)s AND a.applied_at < %(end)s
-      AND (%(track)s::career_track IS NULL OR v.track = %(track)s)
+      AND (%(track)s::text IS NULL OR v.track = %(track)s)
 ), totals AS (
     SELECT (day - %(chart_day)s) / %(step)s AS bucket, sum(saved) AS saved, sum(sent) AS sent
     FROM events GROUP BY bucket
