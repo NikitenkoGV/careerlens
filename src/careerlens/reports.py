@@ -65,17 +65,17 @@ WHERE saved.track IS NOT NULL OR sent.track IS NOT NULL ORDER BY vacancies DESC,
 """
 
 CURRENCIES = """
-SELECT salary_currency AS currency, count(*) AS vacancies,
+SELECT salary_currency AS currency, coalesce(v.salary_period, 'unspecified') AS period, count(*) AS vacancies,
        count(*) FILTER (WHERE salary_min IS NOT NULL AND salary_max IS NOT NULL) AS full_ranges
 FROM vacancies v WHERE """ + VACANCY_PERIOD + """
 AND salary_currency IS NOT NULL AND (salary_min IS NOT NULL OR salary_max IS NOT NULL)
-GROUP BY salary_currency ORDER BY vacancies DESC, currency
+GROUP BY salary_currency, v.salary_period ORDER BY vacancies DESC, currency, period
 """
 
 SALARY_SAMPLES = """
 SELECT (v.salary_min + v.salary_max) / 2 AS midpoint
 FROM vacancies v WHERE """ + VACANCY_PERIOD + """
-AND v.salary_currency=%(currency)s AND v.salary_min IS NOT NULL AND v.salary_max IS NOT NULL
+AND v.salary_currency=%(currency)s AND coalesce(v.salary_period, 'unspecified')=%(pay_period)s AND v.salary_min IS NOT NULL AND v.salary_max IS NOT NULL
 ORDER BY midpoint
 """
 
@@ -88,7 +88,7 @@ FROM cohort c JOIN milestones m ON m.id=c.id
 
 DRILL_VACANCIES = """
 SELECT v.id, v.id AS vacancy_id, v.title, v.company, v.track, v.created_at,
-       v.salary_min, v.salary_max, v.salary_currency
+       v.salary_min, v.salary_max, v.salary_currency, v.salary_period
 FROM vacancies v WHERE """ + VACANCY_PERIOD
 VACANCY_COUNTS = """
 SELECT count(*) AS vacancies_count,

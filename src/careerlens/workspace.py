@@ -172,6 +172,7 @@ class ComparisonRow(VacancyRef):
     salary_min: float | None
     salary_max: float | None
     salary_currency: str | None
+    salary_period: str | None
     skills: list[Requirement]
     required: Coverage
     preferred: Coverage
@@ -183,7 +184,7 @@ def comparison(conn: DB, ids: Annotated[list[UUID], Query(min_length=1, max_leng
         raise HTTPException(422, "Выбери разные вакансии.")
     selected = rows(conn, """
         SELECT v.id, v.title, v.company, v.track, v.location, v.work_format,
-               v.salary_min, v.salary_max, v.salary_currency,
+               v.salary_min, v.salary_max, v.salary_currency, v.salary_period,
                coalesce(jsonb_agg(jsonb_build_object('skill_id', s.id, 'name', s.name,
                      'requirement', vs.requirement, 'level', p.level) ORDER BY s.name)
                      FILTER (WHERE s.id IS NOT NULL), '[]'::jsonb) AS skills

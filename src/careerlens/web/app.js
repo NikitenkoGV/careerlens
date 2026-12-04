@@ -119,6 +119,8 @@ function onSubmit(form, action) {
   });
 }
 
+const payLabels = {hourly: "за час", monthly: "за месяц", yearly: "за год", one_time: "разово", unspecified: "период не указан"};
+
 function salary(item) {
   const { salary_min: low, salary_max: high, salary_currency: currency } = item;
   if (low == null && high == null) return "Зарплата не указана";
@@ -126,7 +128,7 @@ function salary(item) {
   if (low == null) amount = "до " + number.format(high);
   else if (high == null) amount = "от " + number.format(low);
   else amount = number.format(low) + " – " + number.format(high);
-  return currency ? amount + " " + currency : amount;
+  return [amount, currency, payLabels[item.salary_period]].filter(Boolean).join(" ");
 }
 
 function originalLink(url) {
@@ -443,6 +445,7 @@ function activityChart(points) {
 const percent = (ratio) => ratio == null ? "—" : number.format(ratio * 100) + "%";
 const ratio = (count, total) => total ? count + "/" + total + " · " + percent(count / total) : "—";
 let salaryCurrency = "";
+let salaryPeriod = "";
 let detailRequest = 0;
 
 function downloadLink(label, path, params) {
@@ -471,6 +474,7 @@ function showDetails(title, context, metric, scope, extra = {}) {
   if (!modal.open) modal.showModal();
   const params = new URLSearchParams(scope);
   params.delete("currency");
+  params.delete("pay_period");
   for (const [key, value] of Object.entries({ metric, ...extra })) params.set(key, value);
   const exportParams = new URLSearchParams(params);
   exportParams.set("format", "csv");
@@ -529,10 +533,19 @@ function renderSalary(report) {
     { "": "Автоматически", ...Object.fromEntries(report.currencies.map((entry) => [entry.currency, entry.currency])) }, salaryCurrency);
   selection.querySelector("select").addEventListener("change", (event) => {
     salaryCurrency = event.target.value;
+    salaryPeriod = "";
     refresh();
   });
-  const sample = report.currencies.find((entry) => entry.currency === report.currency);
-  panel.append(selection, el("p", sample ? report.currency + " · с зарплатой: " + sample.vacancies
+  const periods = report.currencies.find((entry) => entry.currency === report.currency)?.periods || {};
+  if (!Object.hasOwn(periods, salaryPeriod)) salaryPeriod = "";
+  const periodControl = customSelect("Период оплаты", "report-pay-period",
+    { "": "Автоматически", ...Object.fromEntries(Object.keys(periods).map((code) => [code, payLabels[code]])) }, salaryPeriod);
+  periodControl.querySelector("select").addEventListener("change", (event) => {
+    salaryPeriod = event.target.value;
+    refresh();
+  });
+  const sample = periods[report.period];
+  panel.append(selection, periodControl, el("p", sample ? report.currency + " · " + payLabels[report.period] + " · с зарплатой: " + sample.vacancies
     + " · полных вилок: " + sample.full_ranges : "Для этой валюты нет вакансий.", "muted"));
   if (report.median_midpoint == null) {
     panel.append(el("p", "Для медианы нужны обе границы вилки.", "muted"));
@@ -598,6 +611,7 @@ function renderAnalytics(data, params) {
     })));
   const exportParams = new URLSearchParams(params);
   if (data.salary.currency) exportParams.set("currency", data.salary.currency);
+  if (data.salary.period) exportParams.set("pay_period", data.salary.period);
   byId("analytics-export").href = "/api/v1/analytics/export?" + exportParams;
   workspace.replaceChildren(el("p", analyticsPeriod(params), "muted analytics-period"),
     metrics, activityChart(data.activity), directions, panels);
@@ -768,6 +782,7 @@ async function refresh() {
     if (byId("from-date").value) params.set("from", byId("from-date").value);
     if (byId("to-date").value) params.set("to", byId("to-date").value);
     if (salaryCurrency) params.set("currency", salaryCurrency);
+    if (salaryPeriod) params.set("pay_period", salaryPeriod);
   } else {
     if (byId("skill-filter").value.trim()) params.set("skill", byId("skill-filter").value.trim());
     if (byId("has-salary").checked) params.set("has_salary", "true");
@@ -847,7 +862,7 @@ function openVacancy(item = null) {
 onSubmit(vacancyForm, async () => {
   const body = Object.fromEntries(new FormData(vacancyForm));
   body.tags = body.tags.split(";").map((tag) => tag.trim()).filter(Boolean);
-  for (const key of ["work_format", "closing_date", "description", "personal_note", "employment_type", "seniority"]) {
+  for (const key of ["work_format", "closing_date", "description", "personal_note", "employment_type", "seniority", "salary_period"]) {
     if (!body[key]) body[key] = null;
   }
   body.posted_at = body.posted_at ? new Date(body.posted_at).toISOString() : null;
@@ -1154,6 +1169,7 @@ byId("reset-filters").addEventListener("click", () => {
   byId("sort").value = "recent";
   byId("period-preset").value = "all";
   salaryCurrency = "";
+  salaryPeriod = "";
   byId("has-salary").checked = false;
   byId("favorite-filter").checked = false;
   byId("archive-filter").value = "active";

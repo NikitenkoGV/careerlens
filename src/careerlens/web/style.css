@@ -21,7 +21,7 @@ nav { display: grid; gap: 7px; }
 .nav-button { text-align: left; border: 0; background: transparent; color: #d4dfd8; }
 .nav-button:hover, .nav-button.active { color: #fff; background: #2b4438; }
 .api-link { color: #b6d6c0; font-size: 13px; margin-top: auto; }
-main { width: 100%; max-width: 1440px; margin-inline: auto; padding: 46px clamp(20px, 4vw, 64px); }
+main { min-width: 0; width: 100%; max-width: 1440px; margin-inline: auto; padding: 46px clamp(20px, 4vw, 64px); }
 h1, h2, h3, p { margin: 0; }
 h1 { font-size: clamp(32px, 5vw, 51px); line-height: 1.08; letter-spacing: -.045em; }
 h2 { font-size: 21px; line-height: 1.2; letter-spacing: -.024em; }
@@ -76,7 +76,7 @@ dialog form, #transition-fields { display: grid; gap: 13px; }
 .events p { white-space: pre-wrap; overflow-wrap: anywhere; }
 #import-result ul { max-height: 190px; overflow-y: auto; }
 @media (max-width: 760px) {
-  body { grid-template-columns: 1fr; }
+  body { grid-template-columns: minmax(0, 1fr); }
   .sidebar { position: static; height: auto; min-height: 0; padding: 15px 20px; }
   nav { display: flex; flex-wrap: wrap; margin-top: 10px; }
   .brand-caption, .api-link { display: none; }

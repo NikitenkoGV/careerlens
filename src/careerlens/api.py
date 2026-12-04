@@ -89,6 +89,9 @@ WHERE (%(track)s::text IS NULL OR v.track = %(track)s)
 """
 
 
+SalaryPeriod = Literal["hourly", "monthly", "yearly", "one_time", "unspecified"]
+
+
 class VacancyExtras(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -98,6 +101,7 @@ class VacancyExtras(BaseModel):
     employment_type: str | None = Field(default=None, max_length=60)
     seniority: str | None = Field(default=None, max_length=60)
     closing_date: date | None = None
+    salary_period: Literal["hourly", "monthly", "yearly", "one_time"] | None = None
     tags: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(
         default_factory=list, max_length=20
     )
@@ -239,6 +243,7 @@ class VacancyOut(BaseModel):
     salary_min: Decimal | None
     salary_max: Decimal | None
     salary_currency: str | None
+    salary_period: SalaryPeriod | None
     created_at: datetime
     updated_at: datetime
     application_id: UUID | None
@@ -341,10 +346,14 @@ class DirectionBreakdown(BaseModel):
     skills: list[DirectionSkill]
 
 
-class SalaryCurrency(BaseModel):
-    currency: str
+class SalaryCounts(BaseModel):
     vacancies: int
     full_ranges: int
+
+
+class SalaryCurrency(SalaryCounts):
+    currency: str
+    periods: dict[str, SalaryCounts]
 
 
 class SalaryBin(BaseModel):
@@ -356,6 +365,7 @@ class SalaryBin(BaseModel):
 class SalaryReport(BaseModel):
     currencies: list[SalaryCurrency]
     currency: str | None
+    period: SalaryPeriod | None
     median_midpoint: float | None
     bins: list[SalaryBin]
 
@@ -466,13 +476,13 @@ def export_vacancies(conn: DB, query: VacancyQuery):
     params, order = query
     query_sql = """
         SELECT v.title, v.company, v.url, v.track, v.location, v.work_format,
-               v.salary_min, v.salary_max, v.salary_currency, v.created_at
+               v.salary_min, v.salary_max, v.salary_currency, v.salary_period, v.created_at
         FROM vacancies v
     """
     data = conn.execute(query_sql + LATEST_ATTEMPT + VACANCY_FILTER + order, params)
     return csv_download("careerlens-vacancies.csv",
                         ("title", "company", "url", "track", "location", "work_format",
-                         "salary_min", "salary_max", "salary_currency", "created_at"), data)
+                         "salary_min", "salary_max", "salary_currency", "salary_period", "created_at"), data)
 
 
 def vacancy_details(conn, vacancy_id):
@@ -874,12 +884,24 @@ AnalyticsScope = Annotated[dict, Depends(analytics_scope)]
 Currency = Annotated[str, Query(pattern=r"^[A-Z]{3}$")]
 
 
-def salary_report(conn, params, chosen_currency):
-    currencies = select(conn, reports.CURRENCIES, params).fetchall()
-    currency = chosen_currency or (currencies[0]["currency"] if currencies else None)
+def salary_report(conn, params, chosen_currency, chosen_period):
+    currency_counts = {}
+    for row in select(conn, reports.CURRENCIES, params):
+        entry = currency_counts.setdefault(row["currency"], dict(currency=row["currency"], vacancies=0,
+                                                                 full_ranges=0, periods={}))
+        for key in ("vacancies", "full_ranges"):
+            entry[key] += row[key]
+        entry["periods"][row["period"]] = {key: row[key] for key in ("vacancies", "full_ranges")}
+    currencies = sorted(currency_counts.values(), key=lambda entry: (-entry["vacancies"], entry["currency"]))
+    supported = {row["currency"] for row in currencies}
+    currency = chosen_currency if chosen_currency in supported else (currencies[0]["currency"] if currencies else None)
     if currency is None:
-        return dict(currencies=currencies, currency=None, median_midpoint=None, bins=[])
-    samples = [row[0] for row in conn.execute(reports.SALARY_SAMPLES, dict(params, currency=currency))]
+        return dict(currencies=currencies, currency=None, period=None, median_midpoint=None, bins=[])
+    periods = currency_counts[currency]["periods"]
+    period = chosen_period if chosen_period in periods else min(
+        periods, key=lambda code: (-periods[code]["full_ranges"], -periods[code]["vacancies"], code)
+    )
+    samples = [row[0] for row in conn.execute(reports.SALARY_SAMPLES, dict(params, currency=currency, pay_period=period))]
     bins = []
     value = median(samples) if samples else None
     if samples:
@@ -891,11 +913,11 @@ def salary_report(conn, params, chosen_currency):
             bins = [dict(lower=low + i * width, upper=low + (i + 1) * width, count=0) for i in range(8)]
             for sample in samples:
                 bins[min(7, int((sample - low) // width))]["count"] += 1
-    return dict(currencies=currencies, currency=currency, median_midpoint=value, bins=bins)
+    return dict(currencies=currencies, currency=currency, period=period, median_midpoint=value, bins=bins)
 
 
 @app.get(PREFIX + "/analytics/overview", response_model=AnalyticsOverview)
-def overview(conn: DB, params: AnalyticsScope, currency: Currency | None = None):
+def overview(conn: DB, params: AnalyticsScope, currency: Currency | None = None, pay_period: SalaryPeriod | None = None):
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         counts = select(conn, reports.COUNTS, params).fetchone()
@@ -904,7 +926,7 @@ def overview(conn: DB, params: AnalyticsScope, currency: Currency | None = None)
         statuses = select(conn, reports.CURRENT_STATUSES, params).fetchall()
         activity = select(conn, reports.ACTIVITY, params).fetchall()
         directions = select(conn, reports.DIRECTIONS, params).fetchall()
-        salaries = salary_report(conn, params, currency)
+        salaries = salary_report(conn, params, currency, pay_period)
     return dict(counts, **vacancies, skills=skills, statuses=statuses, activity=activity,
                 directions=directions, salary=salaries)
 
@@ -925,6 +947,7 @@ class DrillRow(BaseModel):
     salary_min: Decimal | None = None
     salary_max: Decimal | None = None
     salary_currency: str | None = None
+    salary_period: SalaryPeriod | None = None
     status: Status | None = None
 
 
@@ -976,8 +999,8 @@ def analytics_details(conn: DB, params: AnalyticsScope, metric: Metric,
 
 @app.get(PREFIX + "/analytics/export", response_class=Response,
          responses={200: {"content": {"text/csv": {}}}})
-def export_report(conn: DB, params: AnalyticsScope, currency: Currency | None = None):
-    report = overview(conn, params, currency)
+def export_report(conn: DB, params: AnalyticsScope, currency: Currency | None = None, pay_period: SalaryPeriod | None = None):
+    report = overview(conn, params, currency, pay_period)
 
     def report_rows():
         for key in ("vacancies_count", "salary_count", "applications_count", "responses_count",
@@ -996,13 +1019,16 @@ def export_report(conn: DB, params: AnalyticsScope, currency: Currency | None = 
         for point in report["activity"]:
             yield "activity", point["start"], point["vacancies"], point["end"], point["applications"]
         for entry in report["salary"]["currencies"]:
-            yield "salary_sample", entry["currency"], entry["vacancies"], entry["full_ranges"]
-        yield "salary_median", report["salary"]["currency"], report["salary"]["median_midpoint"]
+            for period, counts in entry["periods"].items():
+                yield "salary_sample", f"{entry['currency']} / {period}", counts["vacancies"], counts["full_ranges"]
+        salary = report["salary"]
+        label = f"{salary['currency']} / {salary['period']}" if salary["currency"] else ""
+        yield "salary_median", label, salary["median_midpoint"]
         for bucket in report["salary"]["bins"]:
-            yield "salary_range", report["salary"]["currency"], bucket["count"], bucket["lower"], bucket["upper"]
+            yield "salary_range", label, bucket["count"], bucket["lower"], bucket["upper"]
 
     scope = (params["start"].date() if params["start"].year != 1 else "", params["last"], params["track"] or "")
-    records = ((*(list(row) + [""] * (5-len(row))), *scope) for row in report_rows())
+    records = ((*row, *("" for _ in range(5 - len(row))), *scope) for row in report_rows())
     return csv_download("careerlens-analytics.csv",
                         ("section", "label", "value", "detail", "additional", "from_utc", "to_utc", "track"),
                         records)

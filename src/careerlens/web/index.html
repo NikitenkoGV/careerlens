@@ -99,6 +99,8 @@
         <label>Город или формат<input name="location" maxlength="200" placeholder="Например, удалённо"></label>
         <label>Зарплата от<input name="salary_min" type="number" min="0" max="9999999999.99" step="0.01"></label>
         <label>Зарплата до<input name="salary_max" type="number" min="0" max="9999999999.99" step="0.01"></label>
+        <label>Период оплаты<select name="salary_period"><option value="">Не указан</option><option value="hourly">За час</option>
+          <option value="monthly">За месяц</option><option value="yearly">За год</option><option value="one_time">Разовая выплата</option></select></label>
         <label>Валюта<input name="salary_currency" maxlength="3" pattern="[A-Za-z]{3}" placeholder="RUB"></label>
         <label>Дата публикации<input name="posted_at" type="datetime-local"></label>
         <label>Формат работы<select name="work_format"><option value="">Не указан</option><option value="remote">Удалённо</option><option value="hybrid">Гибрид</option><option value="onsite">В офисе</option></select></label>
