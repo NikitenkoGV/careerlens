@@ -15,6 +15,9 @@
       <button type="button" class="nav-button" data-view="today">Сегодня</button>
       <button type="button" class="nav-button active" data-view="vacancies" aria-current="page">Вакансии</button>
       <button type="button" class="nav-button" data-view="applications">Отклики</button>
+      <button type="button" class="nav-button" data-view="skills">Навыки</button>
+      <button type="button" class="nav-button" data-view="comparison">Сравнение <span id="comparison-count"></span></button>
+      <button type="button" class="nav-button" data-view="settings">Справочники</button>
       <button type="button" class="nav-button" data-view="analytics">Аналитика</button>
     </nav>
     <a class="api-link" href="/docs" target="_blank" rel="noopener">Документация API ↗</a>
@@ -48,6 +51,7 @@
       <label class="attempt-filter" hidden>Следующее действие по <input type="date" id="due-to"></label>
       <label class="list-filter">Навык <input id="skill-filter" type="search" maxlength="100" placeholder="Например, SQL" list="catalog-names"></label>
       <datalist id="catalog-names"></datalist>
+      <datalist id="tag-names"></datalist>
       <label class="list-filter">Сортировка
         <select id="sort"><option value="recent">Сначала новые</option><option value="oldest">Сначала старые</option><option value="company">По компании</option></select>
       </label>
@@ -61,6 +65,11 @@
         <select id="archive-filter"><option value="active">Активные</option><option value="archived">Архив</option><option value="all">Все</option></select>
       </label>
       <label class="list-filter check"><input id="favorite-filter" type="checkbox"> Избранное</label>
+      <label class="list-filter">Метка <select id="tag-filter"><option value="">Все метки</option></select></label>
+      <label class="list-filter">Вид <select id="vacancy-layout"><option value="cards">Карточки</option><option value="table">Таблица</option></select></label>
+      <label class="list-filter">Подборка <select id="saved-view"><option value="">Выбрать</option></select></label>
+      <button class="list-filter" id="save-view" type="button">Сохранить подборку</button>
+      <button class="list-filter" id="delete-view" type="button" disabled>Удалить подборку</button>
       <button id="reset-filters" type="button">Сбросить</button>
     </div>
 
@@ -86,7 +95,7 @@
         <label>Занятость<input name="employment_type" maxlength="60" placeholder="Например, полная"></label>
         <label>Уровень<input name="seniority" maxlength="60" placeholder="Например, Junior"></label>
         <label>Приём заявок до<input name="closing_date" type="date"></label>
-        <label class="wide">Метки<input name="tags" placeholder="Стажировка; интересная команда"></label>
+        <label class="wide">Метки<input name="tags" list="tag-names" placeholder="Стажировка; интересная команда"></label>
         <label class="wide">Описание<textarea name="description" rows="3" maxlength="20000"></textarea></label>
         <label class="wide">Личная заметка<textarea name="personal_note" rows="2" maxlength="5000"></textarea></label>
         <label class="wide">Обязательные навыки<input name="required_skills" placeholder="SQL; PostgreSQL; BPMN"></label>
