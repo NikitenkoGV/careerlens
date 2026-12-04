@@ -30,8 +30,9 @@ def inspect_schema(conn):
 
 def records(conn):
     return {
-        table: conn.execute(sql.SQL("SELECT to_jsonb(t) FROM {} AS t ORDER BY t.id").format(sql.Identifier(table))).fetchall()
-        for table in ("vacancies", "applications", "application_events", "application_items", "application_event_revisions")
+        table: conn.execute(sql.SQL("SELECT to_jsonb(t) FROM {} AS t ORDER BY to_jsonb(t)").format(sql.Identifier(table))).fetchall()
+        for table in ("vacancies", "applications", "application_events", "application_items", "application_event_revisions",
+                      "career_tracks", "vacancy_tags", "skill_profile", "learning_plan", "saved_views")
         if conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0] is not None
     }
 
@@ -139,9 +140,63 @@ def exercise_api(dsn):
 
 
 
+def exercise_analytics(conn, dsn):
+    os.environ["DATABASE_URL"] = dsn
+    for index, (status, salary_min, salary_max, currency) in enumerate((
+        ("interview", 100, 200, "USD"), ("rejected", 150, 250, "USD"),
+        ("withdrawn", 50, None, "USD"), ("screening", 100, 300, "EUR"),
+    ), start=1):
+        vacancy = conn.execute("""INSERT INTO vacancies
+            (title,company,url,track,created_at,salary_min,salary_max,salary_currency,salary_period,personal_note)
+            VALUES (%s,'Demo',%s,'data_analyst','2024-01-02T00:00Z',%s,%s,%s,%s,'EXCLUDE-ME')
+            RETURNING id""", ("=1+1" if index == 1 else f"Cohort {index}",
+                             f"https://example.test/analytics-{index}", salary_min, salary_max, currency, "hourly" if index == 3 else "monthly")).fetchone()[0]
+        attempt = conn.execute("""INSERT INTO applications (vacancy_id,status,applied_at,contact)
+            VALUES (%s,%s,'2024-01-02T00:00Z','PRIVATE-CONTACT') RETURNING id""",
+                               (vacancy, status)).fetchone()[0]
+        event = ("2024-01-03T00:00Z","2024-01-05T00:00Z","2024-01-04T00:00Z","2024-02-01T00:00Z")[index-1]
+        conn.execute("""INSERT INTO application_events (application_id,from_status,to_status,changed_at)
+            VALUES (%s,'applied',%s,%s)""", (attempt, status, event))
+
+    scope = {"from":"2024-01-01","to":"2024-01-31","track":"data_analyst"}
+    with TestClient(app) as client:
+        response = client.get("/api/v1/analytics/overview", params={**scope, "currency":"USD"})
+        assert response.status_code == 200, response.text
+        report = response.json()
+        assert report["applications_count"] == 4 and report["responses_count"] == 2
+        assert report["response_rate"] == .5 and report["interview_rate"] == .25 and report["offer_rate"] == 0
+        assert report["median_response_hours"] == 48
+        assert sum(point["applications"] for point in report["activity"]) == 4
+        assert sum(point["vacancies"] for point in report["activity"]) == 4
+        assert report["directions"][0]["with_salary"] == 4
+        assert report["salary"]["median_midpoint"] == 175 and report["salary"]["period"] == "monthly"
+        hourly = client.get("/api/v1/analytics/overview", params={**scope, "currency":"USD", "pay_period":"hourly"}).json()
+        assert hourly["salary"]["median_midpoint"] is None and hourly["salary"]["period"] == "hourly"
+        assert sum(item["count"] for item in report["salary"]["bins"]) == 2
+        assert next(row for row in report["salary"]["currencies"] if row["currency"] == "USD")["vacancies"] == 3
+        detail = client.get("/api/v1/analytics/details", params={**scope, "metric":"response", "limit":1}).json()
+        assert len(detail["items"]) == 1 and detail["has_more"]
+        for url, params in [
+            ("/analytics/details", {**scope, "metric":"response", "format":"csv"}),
+            ("/analytics/export", {**scope, "currency":"USD"}),
+            ("/vacancies/export", {"track":"data_analyst","search":"=1+1"}),
+        ]:
+            download = client.get("/api/v1" + url, params=params)
+            assert download.status_code == 200, download.text
+            assert download.content.startswith(b"\xef\xbb\xbf")
+            assert "PRIVATE-CONTACT" not in download.text and "EXCLUDE-ME" not in download.text
+            assert "attachment" in download.headers["Content-Disposition"]
+            if url != "/analytics/export":
+                assert "'=1+1" in download.text
+        detail_csv = client.get("/api/v1/analytics/details",
+                                params={**scope, "metric":"response", "format":"csv", "limit":1}).text
+        assert "Cohort 2" in detail_csv and "Cohort 4" not in detail_csv
+        assert client.get("/api/v1/analytics/overview", params={"from":"2024-02-02","to":"2024-01-02"}).status_code == 422
+
+
 def main():
     admin_dsn = os.environ["CAREERLENS_TEST_DSN"]
-    databases = ["cl_verify_" + uuid4().hex for _ in range(3)]
+    databases = ["cl_verify_" + uuid4().hex for _ in range(4)]
     pg_bin = Path(os.environ.get("CAREERLENS_PG_BIN", "."))
     parameters = conninfo_to_dict(admin_dsn)
     pg_env = dict(os.environ)
@@ -155,7 +210,7 @@ def main():
             for name in databases:
                 admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
                 created.append(name)
-            fresh_dsn, legacy_dsn, restored_dsn = [make_conninfo(admin_dsn, dbname=name) for name in databases]
+            fresh_dsn, legacy_dsn, restored_dsn, v11_dsn = [make_conninfo(admin_dsn, dbname=name) for name in databases]
             with psycopg.connect(fresh_dsn, autocommit=True) as fresh, psycopg.connect(legacy_dsn, autocommit=True) as legacy:
                 from careerlens.importer import csv_records
 
@@ -176,7 +231,7 @@ def main():
                     FROM vacancies CROSS JOIN skills WHERE vacancies.url LIKE '%da-001'""")
                 legacy.execute(Path("data/demo-applications.sql").read_text())
                 before = records(legacy)
-                assert migrate(legacy, MIGRATIONS) == ["004_skills_workspace.sql", "005_skill_catalog.sql"]
+                assert migrate(legacy, MIGRATIONS) == ["004_skills_workspace.sql", "005_skill_catalog.sql", "006_salary_period.sql"]
                 assert legacy.execute("""SELECT s.name, vs.requirement FROM vacancy_skills vs
                     JOIN skills s ON s.id=vs.skill_id""").fetchall() == [("postgresql", "required")]
                 assert not migrate(legacy, MIGRATIONS)
@@ -190,6 +245,14 @@ def main():
                 ]
                 assert inspect_schema(fresh) == inspect_schema(legacy)
                 exercise_api(legacy_dsn)
+                exercise_analytics(fresh, fresh_dsn)
+                with psycopg.connect(v11_dsn, autocommit=True) as old:
+                    old.execute((MIGRATIONS / "001_initial_schema.sql").read_text())
+                    original = old.execute("""INSERT INTO vacancies (title,company,url,track)
+                        VALUES ('Legacy','Demo','https://legacy.invalid/','other') RETURNING id""").fetchone()[0]
+                    assert len(migrate(old, MIGRATIONS)) == len(list(MIGRATIONS.glob("*.sql")))
+                    assert old.execute("SELECT id, salary_period FROM vacancies").fetchone() == (original, None)
+                    assert inspect_schema(old) == inspect_schema(fresh)
                 with TemporaryDirectory() as temporary:
                     backup = Path(temporary) / "careerlens.dump"
                     subprocess.run([str(pg_bin.resolve() / "pg_dump") if pg_bin != Path(".") else "pg_dump",
@@ -199,7 +262,7 @@ def main():
                     with psycopg.connect(restored_dsn, autocommit=True) as restored:
                         assert records(restored) == records(legacy)
                         assert not migrate(restored, MIGRATIONS)
-            print("Clean schema, 1.3 upgrade, preserved skill links, profile, comparison, filters and backup restoration verified.")
+            print("Clean schema, 1.1 and 1.3 upgrades, preserved skill links, profile, comparison, filters, backup, cohort math, drill-down and safe CSV export verified.")
         finally:
             for name in created:
                 admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))

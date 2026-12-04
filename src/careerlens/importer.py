@@ -35,6 +35,7 @@ class VacancyRow:
     salary_min: Decimal | None
     salary_max: Decimal | None
     salary_currency: str | None
+    salary_period: str | None
     required_skills: tuple[str, ...]
     preferred_skills: tuple[str, ...]
 
@@ -132,6 +133,10 @@ def parse_row(row: dict[str, str | None]) -> VacancyRow:
     if (salary_min is not None or salary_max is not None) and not currency_text:
         raise ValueError("укажите salary_currency, если задана зарплата")
 
+    pay_period = clean(row.get("salary_period"))
+    if pay_period and pay_period not in {"hourly", "monthly", "yearly", "one_time"}:
+        raise ValueError("поле salary_period: укажите hourly, monthly, yearly или one_time")
+
     return VacancyRow(
         source=source,
         external_id=clean(row.get("external_id")) or None,
@@ -144,6 +149,7 @@ def parse_row(row: dict[str, str | None]) -> VacancyRow:
         salary_min=salary_min,
         salary_max=salary_max,
         salary_currency=currency_text or None,
+        salary_period=pay_period or None,
         required_skills=parse_skills(row.get("required_skills")),
         preferred_skills=parse_skills(row.get("preferred_skills")),
     )
@@ -183,11 +189,11 @@ def insert_vacancy(conn: psycopg.Connection, vacancy: VacancyRow) -> bool:
             """
             INSERT INTO vacancies (
                 source, external_id, title, company, url, location, track,
-                posted_at, salary_min, salary_max, salary_currency
+                posted_at, salary_min, salary_max, salary_currency, salary_period
             ) VALUES (
                 %(source)s, %(external_id)s, %(title)s, %(company)s, %(url)s,
                 %(location)s, %(track)s, %(posted_at)s, %(salary_min)s,
-                %(salary_max)s, %(salary_currency)s
+                %(salary_max)s, %(salary_currency)s, %(salary_period)s
             )
             ON CONFLICT DO NOTHING
             RETURNING id
@@ -204,6 +210,7 @@ def insert_vacancy(conn: psycopg.Connection, vacancy: VacancyRow) -> bool:
                 "salary_min": vacancy.salary_min,
                 "salary_max": vacancy.salary_max,
                 "salary_currency": vacancy.salary_currency,
+                "salary_period": vacancy.salary_period,
             },
         ).fetchone()
         if inserted is None:

@@ -6,10 +6,11 @@ import csv
 import logging
 from dataclasses import asdict, fields
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
+from statistics import median
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -25,13 +26,14 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from careerlens import reports, workspace
+from careerlens.exports import csv_download
 from careerlens.importer import add_vacancy_skills, VacancyRow, connect, import_rows, insert_vacancy, parse_row, preview_rows, require_track
 
 load_dotenv(Path.cwd() / ".env")
 WEB = Path(__file__).with_name("web")
 MAX_CSV_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CareerLens", version="1.4.0", docs_url="/docs")
+app = FastAPI(title="CareerLens", version="2.0.0", docs_url="/docs")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
 app.mount("/assets", StaticFiles(directory=WEB), name="assets")
 app.include_router(workspace.router, prefix="/api/v1")
@@ -87,6 +89,9 @@ WHERE (%(track)s::text IS NULL OR v.track = %(track)s)
 """
 
 
+SalaryPeriod = Literal["hourly", "monthly", "yearly", "one_time", "unspecified"]
+
+
 class VacancyExtras(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -96,6 +101,7 @@ class VacancyExtras(BaseModel):
     employment_type: str | None = Field(default=None, max_length=60)
     seniority: str | None = Field(default=None, max_length=60)
     closing_date: date | None = None
+    salary_period: Literal["hourly", "monthly", "yearly", "one_time"] | None = None
     tags: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(
         default_factory=list, max_length=20
     )
@@ -237,6 +243,7 @@ class VacancyOut(BaseModel):
     salary_min: Decimal | None
     salary_max: Decimal | None
     salary_currency: str | None
+    salary_period: SalaryPeriod | None
     created_at: datetime
     updated_at: datetime
     application_id: UUID | None
@@ -322,6 +329,47 @@ class ActivityPoint(BaseModel):
     applications: int
 
 
+class DirectionSkill(BaseModel):
+    name: str
+    mentions: int
+
+
+class DirectionBreakdown(BaseModel):
+    code: str
+    name: str
+    vacancies: int
+    with_salary: int
+    applications: int
+    responses: int
+    interviews: int
+    offers: int
+    skills: list[DirectionSkill]
+
+
+class SalaryCounts(BaseModel):
+    vacancies: int
+    full_ranges: int
+
+
+class SalaryCurrency(SalaryCounts):
+    currency: str
+    periods: dict[str, SalaryCounts]
+
+
+class SalaryBin(BaseModel):
+    lower: float
+    upper: float
+    count: int
+
+
+class SalaryReport(BaseModel):
+    currencies: list[SalaryCurrency]
+    currency: str | None
+    period: SalaryPeriod | None
+    median_midpoint: float | None
+    bins: list[SalaryBin]
+
+
 class AnalyticsOverview(BaseModel):
     vacancies_count: int
     salary_count: int
@@ -330,6 +378,10 @@ class AnalyticsOverview(BaseModel):
     interview_count: int
     offer_count: int
     response_rate: float | None
+    interview_rate: float | None
+    offer_rate: float | None
+    directions: list[DirectionBreakdown]
+    salary: SalaryReport
     median_response_hours: float | None
     skills: list[SkillCount]
     statuses: list[StatusCount]
@@ -389,24 +441,48 @@ def health(conn: DB):
     return {"status": "ok", "database": "ok"}
 
 
-@app.get(PREFIX + "/vacancies", response_model=VacancyPage)
-def list_vacancies(conn: DB, track: Track | None = None, search: str = Query("", max_length=100),
-                   limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
-                   tracked: bool = False, status: Status | None = None,
-                   skill: str = Query("", max_length=100), has_salary: bool = False,
-                   sort: Literal["recent", "oldest", "company"] = "recent",
-                   favorite: bool = False, archive: Literal["active", "archived", "all"] = "all",
-                   tag: str = Query("", max_length=40)):
-    params = dict(track=track, search=search.strip(), limit=limit, offset=offset, tracked=tracked, status=status,
+def vacancy_query(track: Track | None = None, search: str = Query("", max_length=100),
+                  tracked: bool = False, status: Status | None = None,
+                  skill: str = Query("", max_length=100), has_salary: bool = False,
+                  sort: Literal["recent", "oldest", "company"] = "recent",
+                  favorite: bool = False, archive: Literal["active", "archived", "all"] = "all",
+                  tag: str = Query("", max_length=40)):
+    params = dict(track=track, search=search.strip(), tracked=tracked, status=status,
                   skill=skill.strip(), has_salary=has_salary, favorite=favorite, archive=archive, tag=tag.strip())
-    count_sql = "SELECT count(*) FROM vacancies v " + LATEST_ATTEMPT + VACANCY_FILTER
     order = {"recent": "v.created_at DESC", "oldest": "v.created_at", "company": "lower(v.company)"}[sort]
-    listing_sql = VACANCY_DETAILS + VACANCY_FILTER + f" ORDER BY {order}, v.id LIMIT %(limit)s OFFSET %(offset)s"
+    return params, f" ORDER BY {order}, v.id"
+
+
+VacancyQuery = Annotated[tuple, Depends(vacancy_query)]
+
+
+@app.get(PREFIX + "/vacancies", response_model=VacancyPage)
+def list_vacancies(conn: DB, query: VacancyQuery, limit: int = Query(25, ge=1, le=100),
+                   offset: int = Query(0, ge=0)):
+    params, order = query
+    params.update(limit=limit, offset=offset)
+    count_sql = "SELECT count(*) FROM vacancies v " + LATEST_ATTEMPT + VACANCY_FILTER
+    listing_sql = VACANCY_DETAILS + VACANCY_FILTER + order + " LIMIT %(limit)s OFFSET %(offset)s"
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         total = conn.execute(count_sql, params).fetchone()[0]
         items = select(conn, listing_sql, params).fetchall()
     return dict(items=items, total=total, limit=limit, offset=offset)
+
+
+@app.get(PREFIX + "/vacancies/export", response_class=Response,
+         responses={200: {"content": {"text/csv": {}}}})
+def export_vacancies(conn: DB, query: VacancyQuery):
+    params, order = query
+    query_sql = """
+        SELECT v.title, v.company, v.url, v.track, v.location, v.work_format,
+               v.salary_min, v.salary_max, v.salary_currency, v.salary_period, v.created_at
+        FROM vacancies v
+    """
+    data = conn.execute(query_sql + LATEST_ATTEMPT + VACANCY_FILTER + order, params)
+    return csv_download("careerlens-vacancies.csv",
+                        ("title", "company", "url", "track", "location", "work_format",
+                         "salary_min", "salary_max", "salary_currency", "salary_period", "created_at"), data)
 
 
 def vacancy_details(conn, vacancy_id):
@@ -790,9 +866,8 @@ async def upload_csv(request: Request):
         raise HTTPException(422, str(exc)) from exc
 
 
-@app.get(PREFIX + "/analytics/overview", response_model=AnalyticsOverview)
-def overview(conn: DB, track: Track | None = None,
-             from_date: date | None = Query(None, alias="from"), to_date: date | None = Query(None, alias="to")):
+def analytics_scope(track: Track | None = None,
+                    from_date: date | None = Query(None, alias="from"), to_date: date | None = Query(None, alias="to")):
     first = from_date or date(1, 1, 1)
     last = to_date or datetime.now(timezone.utc).date()
     if first > last or last == date.max:
@@ -801,8 +876,48 @@ def overview(conn: DB, track: Track | None = None,
                   end=datetime.combine(last + timedelta(days=1), time.min, timezone.utc))
     chart_day = from_date or date.fromordinal(max(1, last.toordinal() - 29))
     days = (last - chart_day).days + 1
-    params.update(chart_day=chart_day, last=last, step=(days + 29) // 30,
-                  chart_start=datetime.combine(chart_day, time.min, timezone.utc))
+    return dict(params, chart_day=chart_day, last=last, step=(days + 29) // 30,
+                chart_start=datetime.combine(chart_day, time.min, timezone.utc))
+
+
+AnalyticsScope = Annotated[dict, Depends(analytics_scope)]
+Currency = Annotated[str, Query(pattern=r"^[A-Z]{3}$")]
+
+
+def salary_report(conn, params, chosen_currency, chosen_period):
+    currency_counts = {}
+    for row in select(conn, reports.CURRENCIES, params):
+        entry = currency_counts.setdefault(row["currency"], dict(currency=row["currency"], vacancies=0,
+                                                                 full_ranges=0, periods={}))
+        for key in ("vacancies", "full_ranges"):
+            entry[key] += row[key]
+        entry["periods"][row["period"]] = {key: row[key] for key in ("vacancies", "full_ranges")}
+    currencies = sorted(currency_counts.values(), key=lambda entry: (-entry["vacancies"], entry["currency"]))
+    supported = {row["currency"] for row in currencies}
+    currency = chosen_currency if chosen_currency in supported else (currencies[0]["currency"] if currencies else None)
+    if currency is None:
+        return dict(currencies=currencies, currency=None, period=None, median_midpoint=None, bins=[])
+    periods = currency_counts[currency]["periods"]
+    period = chosen_period if chosen_period in periods else min(
+        periods, key=lambda code: (-periods[code]["full_ranges"], -periods[code]["vacancies"], code)
+    )
+    samples = [row[0] for row in conn.execute(reports.SALARY_SAMPLES, dict(params, currency=currency, pay_period=period))]
+    bins = []
+    value = median(samples) if samples else None
+    if samples:
+        low, high = samples[0], samples[-1]
+        width = max(Decimal(".01"), ((high - low) / 8).quantize(Decimal(".01"), rounding=ROUND_CEILING))
+        if high == low:
+            bins = [dict(lower=low, upper=high, count=len(samples))]
+        else:
+            bins = [dict(lower=low + i * width, upper=low + (i + 1) * width, count=0) for i in range(8)]
+            for sample in samples:
+                bins[min(7, int((sample - low) // width))]["count"] += 1
+    return dict(currencies=currencies, currency=currency, period=period, median_midpoint=value, bins=bins)
+
+
+@app.get(PREFIX + "/analytics/overview", response_model=AnalyticsOverview)
+def overview(conn: DB, params: AnalyticsScope, currency: Currency | None = None, pay_period: SalaryPeriod | None = None):
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         counts = select(conn, reports.COUNTS, params).fetchone()
@@ -810,7 +925,113 @@ def overview(conn: DB, track: Track | None = None,
         skills = select(conn, reports.SKILLS, params).fetchall()
         statuses = select(conn, reports.CURRENT_STATUSES, params).fetchall()
         activity = select(conn, reports.ACTIVITY, params).fetchall()
-    return {**counts, **vacancies, "skills": skills, "statuses": statuses, "activity": activity}
+        directions = select(conn, reports.DIRECTIONS, params).fetchall()
+        salaries = salary_report(conn, params, currency, pay_period)
+    return dict(counts, **vacancies, skills=skills, statuses=statuses, activity=activity,
+                directions=directions, salary=salaries)
+
+
+Metric = Literal["vacancies", "salary", "sent", "response", "interview", "offer", "skill", "status"]
+
+
+class DrillRow(BaseModel):
+    id: UUID
+    vacancy_id: UUID
+    title: str
+    company: str
+    track: str
+    created_at: datetime | None = None
+    applied_at: datetime | None = None
+    response_at: datetime | None = None
+    response_hours: float | None = None
+    salary_min: Decimal | None = None
+    salary_max: Decimal | None = None
+    salary_currency: str | None = None
+    salary_period: SalaryPeriod | None = None
+    status: Status | None = None
+
+
+class DrillPage(BaseModel):
+    items: list[DrillRow]
+    has_more: bool
+
+
+def drill_query(metric, skill, status):
+    if metric == "status":
+        if status is None:
+            raise HTTPException(422, "Для детализации статусов укажите этап.")
+        return """
+            SELECT a.id, v.id AS vacancy_id, v.title, v.company, v.track, a.created_at, a.status
+            FROM applications a JOIN vacancies v ON v.id=a.vacancy_id
+            WHERE a.created_at >= %(start)s AND a.created_at < %(end)s
+              AND (%(track)s::text IS NULL OR v.track=%(track)s) AND a.status=%(status)s
+            ORDER BY a.created_at DESC, a.id
+        """
+    if metric in {"vacancies", "salary", "skill"}:
+        condition = ""
+        if metric == "salary":
+            condition = " AND (v.salary_min IS NOT NULL OR v.salary_max IS NOT NULL)"
+        if metric == "skill":
+            if not skill:
+                raise HTTPException(422, "Для детализации навыка укажите его название.")
+            condition = """ AND EXISTS (SELECT 1 FROM vacancy_skills vs JOIN skills s ON s.id=vs.skill_id
+                     WHERE vs.vacancy_id=v.id AND s.name=lower(%(skill)s))"""
+        return reports.DRILL_VACANCIES + condition + " ORDER BY v.created_at DESC, v.id"
+    condition = {"sent": "", "response": "WHERE m.response_at IS NOT NULL",
+                 "interview": "WHERE m.interviewed", "offer": "WHERE m.offered"}[metric]
+    return reports.DRILL_ATTEMPTS + condition + " ORDER BY c.applied_at DESC, c.id"
+
+
+@app.get(PREFIX + "/analytics/details", response_model=DrillPage,
+         responses={200: {"content": {"text/csv": {}}}})
+def analytics_details(conn: DB, params: AnalyticsScope, metric: Metric,
+                      skill: str | None = Query(None, max_length=100), status: Status | None = None,
+                      limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
+                      format: Literal["json", "csv"] = "json"):
+    query = drill_query(metric, skill, status)
+    args = dict(params, skill=skill, status=status, limit=limit + 1, offset=offset)
+    if format == "csv":
+        data = conn.execute(query, args)
+        return csv_download("careerlens-details.csv", (col.name for col in data.description), data)
+    data = select(conn, query + " LIMIT %(limit)s OFFSET %(offset)s", args).fetchall()
+    return dict(items=data[:limit], has_more=len(data) > limit)
+
+
+@app.get(PREFIX + "/analytics/export", response_class=Response,
+         responses={200: {"content": {"text/csv": {}}}})
+def export_report(conn: DB, params: AnalyticsScope, currency: Currency | None = None, pay_period: SalaryPeriod | None = None):
+    report = overview(conn, params, currency, pay_period)
+
+    def report_rows():
+        for key in ("vacancies_count", "salary_count", "applications_count", "responses_count",
+                    "interview_count", "offer_count", "response_rate", "interview_rate", "offer_rate",
+                    "median_response_hours"):
+            yield "summary", key, report[key]
+        for direction in report["directions"]:
+            for key in ("vacancies", "with_salary", "applications", "responses", "interviews", "offers"):
+                yield "direction", direction["name"], direction[key], key
+            for skill in direction["skills"]:
+                yield "direction_skill", direction["name"], skill["mentions"], skill["name"]
+        for skill in report["skills"]:
+            yield "skill", skill["name"], skill["mentions"], skill["required"], skill["preferred"]
+        for status in report["statuses"]:
+            yield "status", status["status"], status["count"]
+        for point in report["activity"]:
+            yield "activity", point["start"], point["vacancies"], point["end"], point["applications"]
+        for entry in report["salary"]["currencies"]:
+            for period, counts in entry["periods"].items():
+                yield "salary_sample", f"{entry['currency']} / {period}", counts["vacancies"], counts["full_ranges"]
+        salary = report["salary"]
+        label = f"{salary['currency']} / {salary['period']}" if salary["currency"] else ""
+        yield "salary_median", label, salary["median_midpoint"]
+        for bucket in report["salary"]["bins"]:
+            yield "salary_range", label, bucket["count"], bucket["lower"], bucket["upper"]
+
+    scope = (params["start"].date() if params["start"].year != 1 else "", params["last"], params["track"] or "")
+    records = ((*row, *("" for _ in range(5 - len(row))), *scope) for row in report_rows())
+    return csv_download("careerlens-analytics.csv",
+                        ("section", "label", "value", "detail", "additional", "from_utc", "to_utc", "track"),
+                        records)
 
 
 @app.get(PREFIX + "/import/template", include_in_schema=False)

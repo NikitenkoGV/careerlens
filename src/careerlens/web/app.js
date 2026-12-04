@@ -119,6 +119,8 @@ function onSubmit(form, action) {
   });
 }
 
+const payLabels = {hourly: "за час", monthly: "за месяц", yearly: "за год", one_time: "разово", unspecified: "период не указан"};
+
 function salary(item) {
   const { salary_min: low, salary_max: high, salary_currency: currency } = item;
   if (low == null && high == null) return "Зарплата не указана";
@@ -126,7 +128,7 @@ function salary(item) {
   if (low == null) amount = "до " + number.format(high);
   else if (high == null) amount = "от " + number.format(low);
   else amount = number.format(low) + " – " + number.format(high);
-  return currency ? amount + " " + currency : amount;
+  return [amount, currency, payLabels[item.salary_period]].filter(Boolean).join(" ");
 }
 
 function originalLink(url) {
@@ -382,7 +384,8 @@ function bars(title, rows) {
     bar.value = item.count;
     bar.setAttribute("aria-label", item.description || item.label);
     row.title = item.description || item.label;
-    row.append(el("span", item.label), bar, el("strong", number.format(item.count)));
+    const label = item.action ? button(item.label, item.action, "bare-link") : el("span", item.label);
+    row.append(label, bar, el("strong", number.format(item.count)));
     panel.append(row);
   }
   return panel;
@@ -439,21 +442,141 @@ function activityChart(points) {
   return panel;
 }
 
-function renderAnalytics(data) {
-  const percent = (ratio) => ratio == null ? "—" : number.format(ratio * 100) + "%";
+const percent = (ratio) => ratio == null ? "—" : number.format(ratio * 100) + "%";
+const ratio = (count, total) => total ? count + "/" + total + " · " + percent(count / total) : "—";
+let salaryCurrency = "";
+let salaryPeriod = "";
+let detailRequest = 0;
+
+function downloadLink(label, path, params) {
+  const link = el("a", label, "button-link");
+  link.href = "/api/v1" + path + "?" + params;
+  link.download = "";
+  return link;
+}
+
+function analyticsPeriod(params) {
+  return (params.get("from") || "За всё время") + " — "
+    + (params.get("to") || new Date().toISOString().slice(0, 10)) + " (UTC)"
+    + (params.has("track") ? " · " + (tracks[params.get("track")] || params.get("track")) : "");
+}
+
+function boundaryLabel(bin, isLast) {
+  if (bin.lower === bin.upper) return number.format(bin.lower);
+  const exact = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 3 });
+  return exact.format(bin.lower) + (isLast ? " – " : " – до ") + exact.format(bin.upper);
+}
+
+function showDetails(title, context, metric, scope, extra = {}) {
+  const modal = byId("analytics-details-dialog");
+  const content = byId("drill-content");
+  byId("drill-title").textContent = title;
+  if (!modal.open) modal.showModal();
+  const params = new URLSearchParams(scope);
+  params.delete("currency");
+  params.delete("pay_period");
+  for (const [key, value] of Object.entries({ metric, ...extra })) params.set(key, value);
+  const exportParams = new URLSearchParams(params);
+  exportParams.set("format", "csv");
+  async function load(offset = 0) {
+    const current = ++detailRequest;
+    content.replaceChildren(el("p", "Загрузка…", "muted"));
+    const paging = new URLSearchParams(params);
+    paging.set("offset", offset);
+    paging.set("limit", 25);
+    try {
+      const result = await api("/analytics/details?" + paging);
+      if (current !== detailRequest || !modal.open) return;
+      content.replaceChildren(el("p", context, "muted"),
+        el("p", analyticsPeriod(params), "muted"),
+        downloadLink("Скачать выборку CSV", "/analytics/details", exportParams));
+      if (!result.items.length) {
+        content.append(el("p", "В выборке нет записей.", "empty"));
+        return;
+      }
+      const attempts = ["sent", "response", "interview", "offer", "status"].includes(metric);
+      const data = result.items.map((row) => {
+        const open = button("Открыть", () => attempts
+          ? openAttemptItem(row) : showVacancy(row.vacancy_id));
+        return [row.title, row.company, tracks[row.track] || row.track,
+          showTime(row.applied_at || row.created_at),
+          row.response_hours == null ? (row.status ? statuses[row.status] : salary(row)) : number.format(row.response_hours) + " ч", open];
+      });
+      const measure = metric === "status" ? "Статус" : attempts ? "Время до ответа" : "Зарплата";
+      if (attempts && metric !== "status") {
+        for (const [index, row] of result.items.entries()) if (row.response_hours == null) data[index][4] = "—";
+      }
+      content.append(buildTable(["Вакансия", "Компания", "Направление", "Дата", measure, ""], data));
+      const pager = el("div", "", "card-actions");
+      const prev = button("← Назад", () => load(offset - 25));
+      const next = button("Далее →", () => load(offset + 25));
+      prev.disabled = offset === 0;
+      next.disabled = !result.has_more;
+      pager.append(prev, el("span", (offset + 1) + "–" + (offset + data.length)), next);
+      content.append(pager);
+    } catch (error) {
+      if (current === detailRequest && modal.open) content.replaceChildren(el("p", error.message, "empty"));
+    }
+  }
+  load();
+}
+
+function renderSalary(report) {
+  const panel = el("section", "", "panel salary-panel");
+  panel.append(el("h2", "Зарплатные вилки"));
+  if (!report.currencies.length) {
+    panel.append(el("p", "В выборке нет зарплат с указанной валютой.", "muted"));
+    return panel;
+  }
+  if (!report.currencies.some((entry) => entry.currency === salaryCurrency)) salaryCurrency = "";
+  const selection = customSelect("Валюта", "salary-currency",
+    { "": "Автоматически", ...Object.fromEntries(report.currencies.map((entry) => [entry.currency, entry.currency])) }, salaryCurrency);
+  selection.querySelector("select").addEventListener("change", (event) => {
+    salaryCurrency = event.target.value;
+    salaryPeriod = "";
+    refresh();
+  });
+  const periods = report.currencies.find((entry) => entry.currency === report.currency)?.periods || {};
+  if (!Object.hasOwn(periods, salaryPeriod)) salaryPeriod = "";
+  const periodControl = customSelect("Период оплаты", "report-pay-period",
+    { "": "Автоматически", ...Object.fromEntries(Object.keys(periods).map((code) => [code, payLabels[code]])) }, salaryPeriod);
+  periodControl.querySelector("select").addEventListener("change", (event) => {
+    salaryPeriod = event.target.value;
+    refresh();
+  });
+  const sample = periods[report.period];
+  panel.append(selection, periodControl, el("p", sample ? report.currency + " · " + payLabels[report.period] + " · с зарплатой: " + sample.vacancies
+    + " · полных вилок: " + sample.full_ranges : "Для этой валюты нет вакансий.", "muted"));
+  if (report.median_midpoint == null) {
+    panel.append(el("p", "Для медианы нужны обе границы вилки.", "muted"));
+    return panel;
+  }
+  panel.append(el("strong", "Медиана середины вилки: " + number.format(report.median_midpoint) + " " + report.currency));
+  const counts = report.bins.map((bin, i) => ({ label: boundaryLabel(bin, i === report.bins.length - 1), count: bin.count }));
+  panel.append(bars("Распределение полных вилок", counts));
+  const details = el("details");
+  details.append(el("summary", "Показать значения"), buildTable(["Интервал", "Вакансии"], counts.map((entry) => [entry.label, entry.count])));
+  panel.append(details);
+  return panel;
+}
+
+function renderAnalytics(data, params) {
+  const total = data.applications_count;
   const stats = [
-    ["Сохранено вакансий", data.vacancies_count],
-    ["Вакансии с зарплатой", percent(data.vacancies_count ? data.salary_count / data.vacancies_count : null)],
-    ["Отправлено откликов", data.applications_count],
-    ["Получили ответ", percent(data.response_rate)],
-    ["Дошли до интервью", data.interview_count],
-    ["Получили оффер", data.offer_count],
-    ["Медиана до ответа", data.median_response_hours == null ? "—" : number.format(data.median_response_hours) + " ч"],
+    ["Сохранено вакансий", data.vacancies_count, "vacancies", "Вакансии по дате добавления"],
+    ["Вакансии с зарплатой", ratio(data.salary_count, data.vacancies_count), "salary", "Есть хотя бы одна граница / сохранённые вакансии"],
+    ["Отправлено откликов", total, "sent", "Попытки, впервые отправленные в периоде"],
+    ["Получили ответ", ratio(data.responses_count, total), "response", "Попытки с ответом к концу периода / отправленные"],
+    ["Дошли до интервью", ratio(data.interview_count, total), "interview", "Зафиксированное интервью к концу периода / отправленные"],
+    ["Получили оффер", ratio(data.offer_count, total), "offer", "Зафиксированный оффер к концу периода / отправленные"],
+    ["Медиана до ответа", data.median_response_hours == null ? "—" : number.format(data.median_response_hours) + " ч",
+      "response", "Медиана среди " + data.responses_count + " попыток с ответом"],
   ];
   const metrics = el("div", "", "metrics");
-  for (const [name, value] of stats) {
+  for (const [name, value, metricId, formula] of stats) {
     const metric = el("article", "", "metric");
-    metric.append(el("span", name), el("strong", value));
+    metric.append(button(name, () => showDetails(name, formula, metricId, params), "bare-link"),
+      el("strong", value), el("small", formula, "muted"));
     metrics.append(metric);
   }
   const panels = el("div", "", "report-panels");
@@ -461,10 +584,37 @@ function renderAnalytics(data) {
     bars("Навыки в вакансиях", data.skills.map((skill) => ({
       label: skill.name, count: skill.mentions,
       description: skill.name + " · обязательный в " + skill.required + ", желательный в " + skill.preferred,
+      action: () => showDetails(skill.name, "Вакансии с этим навыком", "skill", params, { skill: skill.name }),
     }))),
-    bars("Текущие статусы", data.statuses.map((item) => ({ label: statuses[item.status], count: item.count }))),
+    bars("Текущие статусы", data.statuses.map((item) => ({
+      label: statuses[item.status], count: item.count,
+      action: () => showDetails(statuses[item.status], "Текущий статус попыток, созданных в периоде", "status", params, { status: item.status }),
+    }))),
+    renderSalary(data.salary),
   );
-  workspace.replaceChildren(metrics, activityChart(data.activity), panels);
+  const directions = el("section", "", "panel activity");
+  directions.append(el("h2", "Сравнение направлений"));
+  if (!data.directions.length) directions.append(el("p", "За этот период данных нет.", "muted"));
+  else directions.append(buildTable(["Направление", "Вакансии", "С зарплатой", "Ответы", "Интервью", "Офферы", "Топ навыков"],
+    data.directions.map((entry) => {
+      const scope = new URLSearchParams(params);
+      scope.set("track", entry.code);
+      const detailButton = (label, metric) => button(label, () => showDetails(
+        entry.name, "Выборка по направлению", metric, scope), "bare-link");
+      const skills = el("div");
+      for (const skill of entry.skills) skills.append(button(skill.name + " · " + skill.mentions, () =>
+        showDetails(skill.name, "Вакансии с этим навыком", "skill", scope, { skill: skill.name }), "bare-link"));
+      return [entry.name, detailButton(entry.vacancies, "vacancies"), detailButton(ratio(entry.with_salary, entry.vacancies), "salary"),
+        detailButton(ratio(entry.responses, entry.applications), "response"),
+        detailButton(ratio(entry.interviews, entry.applications), "interview"),
+        detailButton(ratio(entry.offers, entry.applications), "offer"), skills];
+    })));
+  const exportParams = new URLSearchParams(params);
+  if (data.salary.currency) exportParams.set("currency", data.salary.currency);
+  if (data.salary.period) exportParams.set("pay_period", data.salary.period);
+  byId("analytics-export").href = "/api/v1/analytics/export?" + exportParams;
+  workspace.replaceChildren(el("p", analyticsPeriod(params), "muted analytics-period"),
+    metrics, activityChart(data.activity), directions, panels);
 }
 
 function openAttemptItem(item) {
@@ -631,6 +781,8 @@ async function refresh() {
     endpoint = "/analytics/overview";
     if (byId("from-date").value) params.set("from", byId("from-date").value);
     if (byId("to-date").value) params.set("to", byId("to-date").value);
+    if (salaryCurrency) params.set("currency", salaryCurrency);
+    if (salaryPeriod) params.set("pay_period", salaryPeriod);
   } else {
     if (byId("skill-filter").value.trim()) params.set("skill", byId("skill-filter").value.trim());
     if (byId("has-salary").checked) params.set("has_salary", "true");
@@ -638,15 +790,16 @@ async function refresh() {
     if (byId("favorite-filter").checked) params.set("favorite", "true");
     if (byId("tag-filter").value) params.set("tag", byId("tag-filter").value);
     if (view === "vacancies") params.set("archive", byId("archive-filter").value);
+    if (byId("search").value) params.set("search", byId("search").value);
+    byId("vacancy-export").href = "/api/v1/vacancies/export?" + params;
     params.set("limit", pageSize);
     params.set("offset", offset);
-    if (byId("search").value) params.set("search", byId("search").value);
   }
   try {
     const data = await api(endpoint + "?" + params);
     if (requestId !== identity) return;
     if (view === "today") renderToday(data);
-    else if (view === "analytics") renderAnalytics(data);
+    else if (view === "analytics") renderAnalytics(data, params);
     else if (!data.items.length && data.total && offset) {
       offset = Math.floor((data.total - 1) / pageSize) * pageSize;
       return refresh();
@@ -709,7 +862,7 @@ function openVacancy(item = null) {
 onSubmit(vacancyForm, async () => {
   const body = Object.fromEntries(new FormData(vacancyForm));
   body.tags = body.tags.split(";").map((tag) => tag.trim()).filter(Boolean);
-  for (const key of ["work_format", "closing_date", "description", "personal_note", "employment_type", "seniority"]) {
+  for (const key of ["work_format", "closing_date", "description", "personal_note", "employment_type", "seniority", "salary_period"]) {
     if (!body[key]) body[key] = null;
   }
   body.posted_at = body.posted_at ? new Date(body.posted_at).toISOString() : null;
@@ -1015,6 +1168,8 @@ byId("reset-filters").addEventListener("click", () => {
   for (const id of ["search", "track", "status-filter", "skill-filter", "from-date", "to-date", "due-from", "due-to"]) byId(id).value = "";
   byId("sort").value = "recent";
   byId("period-preset").value = "all";
+  salaryCurrency = "";
+  salaryPeriod = "";
   byId("has-salary").checked = false;
   byId("favorite-filter").checked = false;
   byId("archive-filter").value = "active";
