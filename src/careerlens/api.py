@@ -17,9 +17,10 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from psycopg import Connection, OperationalError, errors, sql
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -30,7 +31,7 @@ load_dotenv(Path.cwd() / ".env")
 WEB = Path(__file__).with_name("web")
 MAX_CSV_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CareerLens", version="1.2.0", docs_url="/docs")
+app = FastAPI(title="CareerLens", version="1.3.0", docs_url="/docs")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
 app.mount("/assets", StaticFiles(directory=WEB), name="assets")
 
@@ -47,14 +48,23 @@ TRANSITIONS = {
     "withdrawn": (),
 }
 
+LATEST_ATTEMPT = """
+LEFT JOIN LATERAL (
+    SELECT id, status, applied_at FROM applications
+    WHERE vacancy_id = v.id
+    ORDER BY (status NOT IN ('offer','rejected','withdrawn')) DESC, created_at DESC, id DESC
+    LIMIT 1
+) a ON true
+"""
+
 VACANCY_DETAILS = """
 SELECT v.*, a.id AS application_id, a.status AS application_status, a.applied_at,
        ARRAY(SELECT s.name FROM vacancy_skills vs JOIN skills s ON s.id = vs.skill_id
              WHERE vs.vacancy_id = v.id AND vs.requirement = 'required' ORDER BY s.name) AS required_skills,
        ARRAY(SELECT s.name FROM vacancy_skills vs JOIN skills s ON s.id = vs.skill_id
              WHERE vs.vacancy_id = v.id AND vs.requirement = 'preferred' ORDER BY s.name) AS preferred_skills
-FROM vacancies v LEFT JOIN applications a ON a.vacancy_id = v.id
-"""
+FROM vacancies v
+""" + LATEST_ATTEMPT
 VACANCY_FILTER = """
 WHERE (%(track)s::career_track IS NULL OR v.track = %(track)s)
   AND (NOT %(favorite)s OR v.favorite)
@@ -129,10 +139,71 @@ class NoteInput(BaseModel):
 
 class ApplicationInput(NoteInput):
     vacancy_id: UUID
+    occurred_at: AwareDatetime | None = None
 
 
 class StatusInput(NoteInput):
     status: Status
+    occurred_at: AwareDatetime | None = None
+    version: int | None = Field(default=None, ge=1)
+
+
+class EventEdit(NoteInput):
+    status: Status
+    occurred_at: AwareDatetime
+    version: int = Field(ge=1)
+    reason: str = Field(min_length=1, max_length=500)
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class ApplicationProfile(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    contact: str | None = Field(default=None, max_length=2000)
+    resume_label: str | None = Field(default=None, max_length=160)
+
+
+class AgendaInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    kind: Literal["task", "interview", "note"]
+    text: str = Field(min_length=1, max_length=2000)
+    due_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def check_due_date(self):
+        if (self.kind == "note") != (self.due_at is None):
+            raise ValueError("У задачи и интервью должен быть срок, у заметки срока нет.")
+        return self
+
+
+class AgendaItem(AgendaInput):
+    id: UUID
+    application_id: UUID
+    completed_at: datetime | None
+    created_at: datetime
+
+
+class AgendaCompletion(BaseModel):
+    completed: bool
+
+
+class AgendaListItem(AgendaItem):
+    vacancy_id: UUID
+    title: str
+    company: str
+
+
+class TodayPage(BaseModel):
+    items: list[AgendaListItem]
+    has_more: bool
+
+
+class EventRevision(BaseModel):
+    id: int
+    event_id: int
+    previous: dict
+    replacement: dict
+    reason: str
+    recorded_at: datetime
 
 
 class Health(BaseModel):
@@ -180,6 +251,9 @@ class VacancyPage(BaseModel):
 
 class ApplicationOut(BaseModel):
     id: UUID
+    version: int
+    contact: str | None
+    resume_label: str | None
     vacancy_id: UUID
     status: Status
     applied_at: datetime | None
@@ -194,10 +268,26 @@ class ApplicationEvent(BaseModel):
     from_status: Status | None
     to_status: Status
     changed_at: datetime
+    recorded_at: datetime
     note: str | None
 
 
+class AttemptListItem(ApplicationOut):
+    title: str
+    company: str
+    track: Track
+    next_due: datetime | None
+
+
+class ApplicationPage(BaseModel):
+    items: list[AttemptListItem]
+    total: int
+
+
 class ApplicationHistory(ApplicationOut):
+    items: list[AgendaItem]
+    revisions: list[EventRevision]
+    attempts: list[ApplicationOut]
     events: list[ApplicationEvent]
     allowed_statuses: list[Status]
 
@@ -303,7 +393,7 @@ def list_vacancies(conn: DB, track: Track | None = None, search: str = Query("",
                    favorite: bool = False, archive: Literal["active", "archived", "all"] = "all"):
     params = dict(track=track, search=search.strip(), limit=limit, offset=offset, tracked=tracked, status=status,
                   skill=skill.strip(), has_salary=has_salary, favorite=favorite, archive=archive)
-    count_sql = "SELECT count(*) FROM vacancies v LEFT JOIN applications a ON a.vacancy_id = v.id " + VACANCY_FILTER
+    count_sql = "SELECT count(*) FROM vacancies v " + LATEST_ATTEMPT + VACANCY_FILTER
     order = {"recent": "v.created_at DESC", "oldest": "v.created_at", "company": "lower(v.company)"}[sort]
     listing_sql = VACANCY_DETAILS + VACANCY_FILTER + f" ORDER BY {order}, v.id LIMIT %(limit)s OFFSET %(offset)s"
     with conn.transaction():
@@ -411,8 +501,55 @@ def delete_vacancy(vacancy_id: UUID, conn: DB):
     return Response(status_code=204)
 
 
+ATTEMPT_LIST = """
+FROM applications a JOIN vacancies v ON v.id = a.vacancy_id
+LEFT JOIN LATERAL (
+    SELECT min(due_at) AS next_due FROM application_items
+    WHERE application_id = a.id AND completed_at IS NULL
+) next_action ON true
+WHERE (%(track)s::career_track IS NULL OR v.track = %(track)s)
+  AND (%(status)s::application_status IS NULL OR a.status = %(status)s)
+  AND (strpos(lower(v.title), lower(%(search)s)) > 0 OR strpos(lower(v.company), lower(%(search)s)) > 0)
+  AND (%(start)s::timestamptz IS NULL OR next_due >= %(start)s::timestamptz)
+  AND (%(end)s::timestamptz IS NULL OR next_due < %(end)s::timestamptz)
+"""
+
+
+@app.get(PREFIX + "/applications", response_model=ApplicationPage)
+def list_applications(conn: DB, track: Track | None = None, status: Status | None = None,
+                      search: str = Query("", max_length=100), limit: int = Query(24, ge=1, le=100),
+                      offset: int = Query(0, ge=0), due_from: AwareDatetime | None = None,
+                      due_before: AwareDatetime | None = None):
+    params = dict(track=track, status=status, search=search.strip(), limit=limit, offset=offset,
+                  start=due_from, end=due_before)
+    with conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        total = conn.execute("SELECT count(*) " + ATTEMPT_LIST, params).fetchone()[0]
+        rows = select(conn, "SELECT a.*, v.title, v.company, v.track, next_due " + ATTEMPT_LIST
+                      + " ORDER BY next_due NULLS LAST, a.updated_at DESC, a.id LIMIT %(limit)s OFFSET %(offset)s",
+                      params).fetchall()
+    return dict(items=rows, total=total)
+
+
+def event_time(value: datetime | None) -> datetime:
+    now = datetime.now(timezone.utc)
+    if value is not None and value > now:
+        raise HTTPException(422, "Фактическое событие не может быть в будущем.")
+    return value or now
+
+
+def lock_attempt(conn, application_id, version=None):
+    item = select(conn, "SELECT * FROM applications WHERE id = %s FOR UPDATE", (application_id,)).fetchone()
+    if item is None:
+        raise HTTPException(404, "Отклик не найден.")
+    if version is not None and item["version"] != version:
+        raise HTTPException(409, "Отклик изменился. Откройте карточку заново.")
+    return item
+
+
 @app.post(PREFIX + "/applications", status_code=201, response_model=ApplicationOut)
 def create_application(payload: ApplicationInput, conn: DB):
+    changed_at = event_time(payload.occurred_at)
     try:
         with conn.transaction():
             item = select(
@@ -420,14 +557,14 @@ def create_application(payload: ApplicationInput, conn: DB):
                 (payload.vacancy_id, payload.note),
             ).fetchone()
             conn.execute(
-                "INSERT INTO application_events (application_id, to_status, note) VALUES (%s, 'saved', %s)",
-                (item["id"], payload.note),
+                "INSERT INTO application_events (application_id, to_status, note, changed_at) VALUES (%s, 'saved', %s, %s)",
+                (item["id"], payload.note, changed_at),
             )
             return item
     except errors.ForeignKeyViolation as exc:
         raise HTTPException(404, "Вакансия не найдена.") from exc
     except errors.UniqueViolation as exc:
-        raise HTTPException(409, "Отклик для этой вакансии уже есть.") from exc
+        raise HTTPException(409, "У этой вакансии уже есть открытый отклик.") from exc
 
 
 @app.get(PREFIX + "/applications/{application_id}", response_model=ApplicationHistory)
@@ -439,30 +576,128 @@ def application_history(application_id: UUID, conn: DB):
             raise HTTPException(404, "Отклик не найден.")
         events = select(conn, "SELECT * FROM application_events WHERE application_id = %s ORDER BY changed_at DESC, id DESC",
                         (application_id,)).fetchall()
-        return {**item, "events": events, "allowed_statuses": TRANSITIONS[item["status"]]}
+        items = select(conn, "SELECT * FROM application_items WHERE application_id = %s ORDER BY created_at DESC, id",
+                       (application_id,)).fetchall()
+        attempts = select(conn, "SELECT * FROM applications WHERE vacancy_id = %s ORDER BY created_at DESC, id",
+                          (item["vacancy_id"],)).fetchall()
+        revisions = select(conn, """SELECT r.* FROM application_event_revisions r
+                           JOIN application_events e ON e.id = r.event_id
+                           WHERE e.application_id = %s ORDER BY r.id DESC""", (application_id,)).fetchall()
+        return {**item, "events": events, "allowed_statuses": TRANSITIONS[item["status"]],
+                "items": items, "attempts": attempts, "revisions": revisions}
 
 
 @app.patch(PREFIX + "/applications/{application_id}/status", response_model=ApplicationOut)
 def change_status(application_id: UUID, payload: StatusInput, conn: DB):
     with conn.transaction():
-        row = conn.execute("SELECT status FROM applications WHERE id = %s FOR UPDATE", (application_id,)).fetchone()
-        if row is None:
-            raise HTTPException(404, "Отклик не найден.")
-        previous = row[0]
+        item = lock_attempt(conn, application_id, payload.version)
+        previous = item["status"]
         if payload.status not in TRANSITIONS[previous]:
             raise HTTPException(422, "Этот переход между статусами недоступен.")
-        changed_at = conn.execute("SELECT clock_timestamp()").fetchone()[0]
-        updated = select(
-            conn, """UPDATE applications SET status=%(status)s::application_status, updated_at=%(changed_at)s,
-                          applied_at=CASE WHEN %(status)s::application_status='applied' THEN %(changed_at)s ELSE applied_at END
-                     WHERE id=%(id)s RETURNING *""",
-            dict(status=payload.status, id=application_id, changed_at=changed_at),
-        ).fetchone()
+        changed_at = event_time(payload.occurred_at)
+        last_event = conn.execute("SELECT max(changed_at) FROM application_events WHERE application_id = %s",
+                                  (application_id,)).fetchone()[0]
+        if last_event is not None and changed_at < last_event:
+            raise HTTPException(422, "Дата перехода не может быть раньше последнего события.")
         conn.execute(
             "INSERT INTO application_events (application_id, from_status, to_status, note, changed_at) VALUES (%s,%s,%s,%s,%s)",
             (application_id, previous, payload.status, payload.note, changed_at),
         )
-        return updated
+        applied = changed_at if payload.status == "applied" else item["applied_at"]
+        return write_status(conn, application_id, payload.status, applied)
+
+
+def write_status(conn, application_id, status, applied_at):
+    return select(
+        conn, """UPDATE applications SET status=%s, applied_at=%s,
+                      updated_at=clock_timestamp(), version=version+1 WHERE id=%s RETURNING *""",
+        (status, applied_at, application_id),
+    ).fetchone()
+
+
+@app.patch(PREFIX + "/applications/{application_id}/events/{event_id}", response_model=ApplicationOut)
+def correct_event(application_id: UUID, event_id: int, payload: EventEdit, conn: DB):
+    try:
+        with conn.transaction():
+            lock_attempt(conn, application_id, payload.version)
+            happened = event_time(payload.occurred_at)
+            events = select(conn, "SELECT * FROM application_events WHERE application_id = %s",
+                            (application_id,)).fetchall()
+            target = next((event for event in events if event["id"] == event_id), None)
+            if target is None:
+                raise HTTPException(404, "Событие не найдено.")
+            snapshot = lambda event: dict(to_status=event["to_status"], from_status=event["from_status"],
+                                          changed_at=event["changed_at"].isoformat(), note=event["note"])
+            previous = snapshot(target)
+            target.update(to_status=payload.status, changed_at=happened, note=payload.note)
+            state, applied = None, None
+            for event in sorted(events, key=lambda row: (row["changed_at"], row["id"])):
+                next_state = event["to_status"]
+                if next_state not in (TRANSITIONS[state] if state else ("saved",)):
+                    raise HTTPException(422, f"Нарушена последовательность: переход {state or 'начало'} → {next_state}.")
+                if event is target or event["from_status"] != state:
+                    conn.execute("""UPDATE application_events SET from_status=%s, to_status=%s,
+                                    changed_at=%s, note=%s WHERE id=%s""",
+                                 (state, next_state, event["changed_at"], event["note"], event["id"]))
+                    event["from_status"] = state
+                state = next_state
+                if state == "applied":
+                    applied = event["changed_at"]
+            conn.execute("""INSERT INTO application_event_revisions (event_id, previous, replacement, reason)
+                            VALUES (%s, %s, %s, %s)""",
+                         (event_id, Jsonb(previous), Jsonb(snapshot(target)), payload.reason))
+            return write_status(conn, application_id, state, applied)
+    except errors.UniqueViolation as exc:
+        raise HTTPException(409, "У вакансии уже есть другая открытая попытка.") from exc
+
+
+@app.patch(PREFIX + "/applications/{application_id}/profile", response_model=ApplicationOut)
+def set_application_profile(application_id: UUID, payload: ApplicationProfile, conn: DB):
+    with conn.transaction():
+        lock_attempt(conn, application_id)
+        return select(conn, """UPDATE applications SET contact=%s, resume_label=%s
+                               WHERE id=%s RETURNING *""",
+                      (payload.contact, payload.resume_label, application_id)).fetchone()
+
+
+@app.post(PREFIX + "/applications/{application_id}/items", status_code=201, response_model=AgendaItem)
+def add_agenda_item(application_id: UUID, payload: AgendaInput, conn: DB):
+    with conn.transaction():
+        lock_attempt(conn, application_id)
+        return select(conn, """INSERT INTO application_items (application_id, kind, text, due_at)
+                               VALUES (%s,%s,%s,%s) RETURNING *""",
+                      (application_id, payload.kind, payload.text, payload.due_at)).fetchone()
+
+
+@app.put(PREFIX + "/applications/{application_id}/items/{item_id}", response_model=AgendaItem)
+def edit_agenda_item(application_id: UUID, item_id: UUID, payload: AgendaInput, conn: DB):
+    saved = select(conn, """UPDATE application_items SET text=%s, due_at=%s
+                       WHERE application_id=%s AND id=%s AND kind=%s RETURNING *""",
+                   (payload.text, payload.due_at, application_id, item_id, payload.kind)).fetchone()
+    if saved is None:
+        raise HTTPException(404, "Запись не найдена или её тип изменился.")
+    return saved
+
+
+@app.patch(PREFIX + "/applications/{application_id}/items/{item_id}", response_model=AgendaItem)
+def complete_agenda_item(application_id: UUID, item_id: UUID, payload: AgendaCompletion, conn: DB):
+    saved = select(conn, """UPDATE application_items
+        SET completed_at=CASE WHEN %s THEN coalesce(completed_at, now()) END
+        WHERE application_id=%s AND id=%s AND kind <> 'note' RETURNING *""",
+        (payload.completed, application_id, item_id)).fetchone()
+    if saved is None:
+        raise HTTPException(404, "Задача или интервью не найдены.")
+    return saved
+
+
+@app.get(PREFIX + "/today", response_model=TodayPage)
+def agenda_today(conn: DB, before: AwareDatetime):
+    items = select(conn, """SELECT i.*, v.id AS vacancy_id, v.title, v.company
+                   FROM application_items i JOIN applications a ON a.id=i.application_id
+                   JOIN vacancies v ON v.id=a.vacancy_id
+                   WHERE i.completed_at IS NULL AND i.due_at < %s
+                   ORDER BY i.due_at, i.id LIMIT 201""", (before,)).fetchall()
+    return dict(items=items[:200], has_more=len(items) > 200)
 
 
 def read_import(raw: bytes, *, preview: bool):
