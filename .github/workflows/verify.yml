@@ -47,9 +47,5 @@ jobs:
           chmod +x "$PG_BIN/pg_dump" "$PG_BIN/pg_restore"
           CAREERLENS_PG_BIN="$PG_BIN" python scripts/verify_release.py
       - name: Verify the Compose startup
-        run: |
-          docker compose up -d --build
-          curl --retry 20 --retry-all-errors --retry-delay 2 --fail http://127.0.0.1:8000/api/v1/health
-      - name: Remove the disposable Compose project
-        if: always()
-        run: docker compose down -v
+        shell: pwsh
+        run: ./scripts/verify_compose.ps1
