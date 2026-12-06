@@ -26,6 +26,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from careerlens import reports, workspace
+from careerlens.calendar import interview_download
 from careerlens.exports import csv_download
 from careerlens.importer import add_vacancy_skills, VacancyRow, connect, import_rows, insert_vacancy, parse_row, preview_rows, require_track
 
@@ -33,7 +34,7 @@ load_dotenv(Path.cwd() / ".env")
 WEB = Path(__file__).with_name("web")
 MAX_CSV_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CareerLens", version="2.0.0", docs_url="/docs")
+app = FastAPI(title="CareerLens", version="2.1.0", docs_url="/docs")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
 app.mount("/assets", StaticFiles(directory=WEB), name="assets")
 app.include_router(workspace.router, prefix="/api/v1")
@@ -792,6 +793,25 @@ def complete_agenda_item(application_id: UUID, item_id: UUID, payload: AgendaCom
     if saved is None:
         raise HTTPException(404, "Задача или интервью не найдены.")
     return saved
+
+
+@app.get(
+    PREFIX + "/applications/{application_id}/items/{item_id}/calendar.ics",
+    response_class=Response,
+    responses={
+        200: {"content": {"text/calendar": {"schema": {"type": "string"}}}},
+        404: {"description": "Открытое интервью не найдено."},
+    },
+)
+def export_interview(application_id: UUID, item_id: UUID, conn: DB):
+    item = select(conn, """SELECT i.id, i.text, i.due_at, v.title, v.company
+                  FROM application_items i JOIN applications a ON a.id=i.application_id
+                  JOIN vacancies v ON v.id=a.vacancy_id
+                  WHERE i.application_id=%s AND i.id=%s AND i.kind='interview' AND i.completed_at IS NULL""",
+                  (application_id, item_id)).fetchone()
+    if item is None:
+        raise HTTPException(404, "Открытое интервью не найдено.")
+    return interview_download(item)
 
 
 @app.get(PREFIX + "/today", response_model=TodayPage)
