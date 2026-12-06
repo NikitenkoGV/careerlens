@@ -94,18 +94,44 @@ def exercise_api(dsn):
         second_path = "/applications/" + second["id"]
         task = call("POST", second_path + "/items", 201,
                     json={"kind": "task", "text": "Подготовить материалы", "due_at": occurred(-2)})
-        call("POST", second_path + "/items", 201, json={"kind": "note", "text": "Независимая заметка"})
+        note = call("POST", second_path + "/items", 201, json={"kind": "note", "text": "Независимая заметка"})
         interview = call("POST", second_path + "/items", 201,
                          json={"kind": "interview", "text": "Интервью", "due_at": occurred(36)})
-        call("PUT", second_path + "/items/" + interview["id"],
-             json={"kind": "interview", "text": "Перенос", "due_at": occurred(48)})
+        interview_path = second_path + "/items/" + interview["id"]
+        calendar_path = interview_path + "/calendar.ics"
+        original_calendar = client.get("/api/v1" + calendar_path)
+        planned_at = (now + timedelta(hours=48)).astimezone(timezone(timedelta(hours=10)))
+        interview_text = "Перенос, ссылка; " + "данные 🌏 " * 20 + "\\зал\r\nATTENDEE:example"
+        call("PUT", interview_path,
+             json={"kind": "interview", "text": interview_text, "due_at": planned_at.isoformat()})
         call("PATCH", second_path + "/profile", json={"contact": "HR", "resume_label": "rev-2"})
+        calendar = client.get("/api/v1" + calendar_path)
+        assert original_calendar.status_code == calendar.status_code == 200
+        assert calendar.headers["content-type"] == "text/calendar; charset=utf-8"
+        assert calendar.headers["content-disposition"] == 'attachment; filename="careerlens-interview.ics"'
+        assert calendar.headers["cache-control"] == "no-store"
+        assert all(len(line) <= 75 for line in calendar.content.split(b"\r\n"))
+        unfolded = calendar.text.replace("\r\n ", "")
+        uid = f"UID:interview-{interview['id']}@careerlens"
+        assert uid in original_calendar.text and uid in unfolded
+        assert f"DTSTART:{(now + timedelta(hours=48)):%Y%m%dT%H%M%SZ}\r\n" in unfolded
+        assert f"DTSTART:{(now + timedelta(hours=36)):%Y%m%dT%H%M%SZ}\r\n" in original_calendar.text
+        assert "SUMMARY:Интервью: New · Demo\r\n" in unfolded
+        assert r"DESCRIPTION:Перенос\, ссылка\; " + "данные 🌏 " * 20 + r"\\зал\nATTENDEE:example" + "\r\n" in unfolded
+        assert "\r\nATTENDEE:" not in unfolded and "rev-2" not in unfolded and "Private" not in unfolded
+        for item_id in (task["id"], note["id"]):
+            call("GET", second_path + "/items/" + item_id + "/calendar.ics", 404)
+        call("GET", attempt + "/items/" + interview["id"] + "/calendar.ics", 404)
         assert call("GET", second_path)["contact"] == "HR"
         assert len(call("GET", "/today", params={"before": occurred(24)})["items"]) == 1
         assert call("GET", "/applications", params={"due_before": occurred(24)})["total"] == 1
         call("PATCH", second_path + "/items/" + task["id"], json={"completed": True})
         assert not call("GET", "/today", params={"before": occurred(24)})["items"]
         assert len(call("GET", "/today", params={"before": occurred(72)})["items"]) == 1
+        call("PATCH", interview_path, json={"completed": True})
+        call("GET", calendar_path, 404)
+        call("PATCH", interview_path, json={"completed": False})
+        assert client.get("/api/v1" + calendar_path).status_code == 200
         call("PATCH", path + "/flags", json={"favorite": True, "archived": True})
         assert call("GET", "/vacancies", params={"archive": "active"})["total"] == initial
         assert call("GET", "/vacancies", params={"archive": "archived", "favorite": True})["total"] == 1
@@ -262,7 +288,7 @@ def main():
                     with psycopg.connect(restored_dsn, autocommit=True) as restored:
                         assert records(restored) == records(legacy)
                         assert not migrate(restored, MIGRATIONS)
-            print("Clean schema, 1.1 and 1.3 upgrades, preserved skill links, profile, comparison, filters, backup, cohort math, drill-down and safe CSV export verified.")
+            print("Clean schema, upgrades, backup, workspace, cohort math, drill-down, CSV and interview calendar export verified.")
         finally:
             for name in created:
                 admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))

@@ -450,7 +450,7 @@ let detailRequest = 0;
 
 function downloadLink(label, path, params) {
   const link = el("a", label, "button-link");
-  link.href = "/api/v1" + path + "?" + params;
+  link.href = "/api/v1" + path + (params ? "?" + params : "");
   link.download = "";
   return link;
 }
@@ -631,6 +631,10 @@ function localDay(value, extraDays = 0) {
 const itemKinds = { task: "Задача", interview: "Интервью", note: "Заметка" };
 const showTime = (date) => date ? dateTime.format(new Date(date)) : "—";
 
+function interviewCalendarLink(item) {
+  return downloadLink("В календарь (.ics)", "/applications/" + item.application_id + "/items/" + item.id + "/calendar.ics");
+}
+
 function renderToday(data) {
   const now = new Date();
   const tomorrow = localDay(null, 1);
@@ -650,7 +654,10 @@ function renderToday(data) {
     for (const item of items) {
       const row = el("article", "", "agenda-row");
       row.append(el("strong", item.text), el("p", itemKinds[item.kind] + " · " + showTime(item.due_at), "muted"));
-      row.append(button(item.title + " · " + item.company, () => openAttemptItem(item)));
+      const actions = el("div", "", "card-actions");
+      actions.append(button(item.title + " · " + item.company, () => openAttemptItem(item)));
+      if (item.kind === "interview") actions.append(interviewCalendarLink(item));
+      row.append(actions);
       panel.append(row);
     }
     panels.append(panel);
@@ -953,6 +960,7 @@ function showApplicationPlan(item, data) {
     row.append(el("small", label + (entry.completed_at ? " · завершено" : "")), el("p", entry.text, "vacancy-text"));
     const controls = el("div", "", "card-actions");
     controls.append(button("Изменить", () => editItem(entry.kind, entry)));
+    if (entry.kind === "interview" && !entry.completed_at) controls.append(interviewCalendarLink(entry));
     if (entry.kind !== "note") {
       const done = button(entry.completed_at ? "Снова открыть" : "Завершить", async () => {
         done.disabled = true;
