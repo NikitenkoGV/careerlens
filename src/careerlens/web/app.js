@@ -57,7 +57,7 @@ function options(select, choices) {
 
 options(byId("status-filter"), statuses);
 
-async function api(path, { method = "GET", json, csv, checksum } = {}) {
+async function api(path, { method = "GET", json, csv, checksum, asBlob = false } = {}) {
   const headers = {};
   if (checksum) headers["X-CSV-Checksum"] = checksum;
   let body;
@@ -71,6 +71,7 @@ async function api(path, { method = "GET", json, csv, checksum } = {}) {
   }
   const response = await fetch("/api/v1" + path, { method, headers, body });
   if (response.status === 204) return null;
+  if (response.ok && asBlob) return response.blob();
   const data = await response.json().catch(() => null);
   if (!response.ok) {
     const detail = data?.detail;
@@ -713,7 +714,38 @@ function interviewCalendarLink(item) {
   return downloadLink("В календарь (.ics)", "/applications/" + item.application_id + "/items/" + item.id + "/calendar.ics");
 }
 
-function renderToday(data) {
+function upcomingInterviewExport(before) {
+  const toolbar = el("div", "", "toolbar");
+  const reminder = customSelect("Напоминание", "interview-reminder",
+    { 15: "За 15 минут", 30: "За 30 минут", 60: "За час" }, "");
+  const select = reminder.querySelector("select");
+  select.prepend(new Option("Без напоминания", "", true, true));
+  const control = button("Скачать ближайшие интервью (.ics)", async () => {
+    control.disabled = true;
+    notify("");
+    try {
+      const params = new URLSearchParams({ before });
+      if (select.value) params.set("reminder", select.value);
+      const file = await api("/today/interviews.ics?" + params, { asBlob: true });
+      const url = URL.createObjectURL(file);
+      const link = el("a");
+      link.href = url;
+      link.download = "careerlens-interviews.ics";
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      if (control.isConnected) notify(error.message, true);
+    } finally {
+      control.disabled = false;
+    }
+  });
+  toolbar.append(reminder, control);
+  return toolbar;
+}
+
+function renderToday(data, before) {
   const now = new Date();
   const tomorrow = localDay(null, 1);
   const groups = [
@@ -723,7 +755,7 @@ function renderToday(data) {
     const due = new Date(item.due_at);
     groups[due < now ? 0 : due < tomorrow ? 1 : 2][1].push(item);
   }
-  workspace.replaceChildren();
+  workspace.replaceChildren(upcomingInterviewExport(before));
   const panels = el("div", "", "today-panels");
   for (const [label, items] of groups) {
     const panel = el("section", "", "panel");
@@ -885,7 +917,7 @@ async function refresh() {
   try {
     const data = await api(endpoint + "?" + params);
     if (requestId !== identity) return;
-    if (view === "today") renderToday(data);
+    if (view === "today") renderToday(data, params.get("before"));
     else if (view === "analytics") renderAnalytics(data, params);
     else if (!data.items.length && data.total && offset) {
       offset = Math.floor((data.total - 1) / pageSize) * pageSize;

@@ -1,5 +1,6 @@
-"""iCalendar export for an individual interview."""
+"""iCalendar export for scheduled interviews."""
 
+from collections.abc import Iterable
 from datetime import datetime, timezone
 
 from fastapi.responses import Response
@@ -31,25 +32,44 @@ def _fold(line: str) -> str:
     return "\r\n ".join(parts)
 
 
-def interview_download(item) -> Response:
-    lines = (
-        "BEGIN:VCALENDAR",
-        "VERSION:2.0",
-        "PRODID:-//CareerLens//Interview Calendar//EN",
+def _interview_lines(item: dict, stamp: str, reminder_minutes: int | None) -> list[str]:
+    title = _text(f"Интервью: {item['title']} · {item['company']}")
+    lines = [
         "BEGIN:VEVENT",
         f"UID:interview-{item['id']}@careerlens",
-        f"DTSTAMP:{_utc_stamp(datetime.now(timezone.utc))}",
+        f"DTSTAMP:{stamp}",
         f"DTSTART:{_utc_stamp(item['due_at'])}",
-        "SUMMARY:" + _text(f"Интервью: {item['title']} · {item['company']}"),
+        "SUMMARY:" + title,
         "DESCRIPTION:" + _text(item["text"]),
-        "END:VEVENT",
-        "END:VCALENDAR",
-    )
+    ]
+    if reminder_minutes is not None:
+        lines += [
+            "BEGIN:VALARM",
+            f"TRIGGER:-PT{reminder_minutes}M",
+            "ACTION:DISPLAY",
+            "DESCRIPTION:" + title,
+            "END:VALARM",
+        ]
+    lines.append("END:VEVENT")
+    return lines
+
+
+def interview_download(
+    items: Iterable[dict],
+    *,
+    filename: str,
+    reminder_minutes: int | None = None,
+) -> Response:
+    stamp = _utc_stamp(datetime.now(timezone.utc))
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//CareerLens//Interview Calendar//EN"]
+    for item in items:
+        lines.extend(_interview_lines(item, stamp, reminder_minutes))
+    lines.append("END:VCALENDAR")
     return Response(
         content="\r\n".join(map(_fold, lines)) + "\r\n",
         media_type="text/calendar",
         headers={
-            "Content-Disposition": 'attachment; filename="careerlens-interview.ics"',
+            "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "no-store",
         },
     )
