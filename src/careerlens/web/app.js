@@ -224,6 +224,84 @@ function showSkillPicks() {
   }
 }
 
+const descriptionField = vacancyForm.elements.description;
+const scanSkills = byId("scan-skills");
+const scanStatus = byId("skill-scan-status");
+const scanResults = byId("skill-scan-results");
+const applySuggestions = byId("apply-skill-suggestions");
+const skillFields = ["required_skills", "preferred_skills"];
+let scanRequest = null;
+let skillChoices = [];
+
+function resetSkillScan() {
+  scanRequest = null;
+  skillChoices = [];
+  scanStatus.textContent = "";
+  scanResults.replaceChildren();
+  scanSkills.disabled = !descriptionField.value.trim();
+  applySuggestions.hidden = true;
+  applySuggestions.disabled = true;
+}
+
+function currentVacancySkills() {
+  const values = skillFields.flatMap((key) => vacancyForm.elements[key].value.split(";"));
+  const names = new Set(values.map((value) => value.trim().toLowerCase()).filter(Boolean));
+  for (const { name, aliases } of catalog) {
+    if (aliases.some((alias) => names.has(alias))) names.add(name);
+  }
+  return names;
+}
+
+descriptionField.addEventListener("input", resetSkillScan);
+scanSkills.addEventListener("click", async () => {
+  resetSkillScan();
+  const request = {};
+  scanRequest = request;
+  scanSkills.disabled = true;
+  scanStatus.textContent = "Ищем совпадения в каталоге…";
+  try {
+    const matches = await api("/skills/suggestions", { method: "POST", json: { description: descriptionField.value } });
+    if (scanRequest !== request || !vacancyForm.closest("dialog").open) return;
+    const existing = currentVacancySkills();
+    const missing = matches.filter(({ name }) => !existing.has(name));
+    scanStatus.textContent = missing.length ? "Отметь навыки, которые хочешь добавить."
+      : matches.length ? "Все найденные навыки уже указаны." : "В каталоге совпадений не найдено.";
+    skillChoices = missing.map(({ name, context }) => {
+      const label = el("label");
+      const select = el("select");
+      options(select, { "": "Пропустить", required_skills: "Обязательный", preferred_skills: "Желательный" });
+      label.append(el("strong", name), el("small", context, "muted"), select);
+      scanResults.append(label);
+      return { name, select };
+    });
+    applySuggestions.hidden = !missing.length;
+  } catch (error) {
+    if (scanRequest === request) scanStatus.textContent = error.message;
+  } finally {
+    if (scanRequest === request) scanSkills.disabled = false;
+  }
+});
+
+scanResults.addEventListener("change", () => {
+  applySuggestions.disabled = !skillChoices.some(({ select }) => select.value);
+});
+
+applySuggestions.addEventListener("click", () => {
+  const existing = currentVacancySkills();
+  let added = 0;
+  for (const key of skillFields) {
+    const names = skillChoices.filter(({ name, select }) => select.value === key && !existing.has(name));
+    if (!names.length) continue;
+    const field = vacancyForm.elements[key];
+    const values = field.value.split(";").map((value) => value.trim()).filter(Boolean);
+    field.value = [...values, ...names.map(({ name }) => name)].join("; ");
+    added += names.length;
+  }
+  resetSkillScan();
+  scanStatus.textContent = added ? "Добавлено в форму: " + added + ". Сохрани вакансию, чтобы записать изменения."
+    : "Выбранные навыки уже указаны.";
+});
+
 function filterBySkill(name) {
   byId("skill-filter").value = name;
   offset = 0;
@@ -863,6 +941,7 @@ function openVacancy(item = null) {
     }
     vacancyForm.elements.posted_at.value = item.posted_at ? inputDate(item.posted_at) : "";
   }
+  resetSkillScan();
   byId("vacancy-dialog").showModal();
 }
 

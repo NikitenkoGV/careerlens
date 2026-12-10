@@ -113,6 +113,12 @@
         <label class="wide">Обязательные навыки<input name="required_skills" placeholder="SQL; PostgreSQL; BPMN"></label>
         <label class="wide">Желательные навыки<input name="preferred_skills" placeholder="Python; Docker"></label>
       </div>
+      <section class="skill-picker" aria-label="Навыки из описания">
+        <button type="button" id="scan-skills" disabled>Найти навыки в описании</button>
+        <p id="skill-scan-status" class="muted" role="status"></p>
+        <div id="skill-scan-results" class="skill-scan-results"></div>
+        <button type="button" id="apply-skill-suggestions" hidden disabled>Добавить выбранные</button>
+      </section>
       <details class="skill-picker">
         <summary id="catalog-title">Каталог навыков</summary>
         <div class="fields">

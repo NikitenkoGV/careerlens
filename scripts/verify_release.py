@@ -142,6 +142,21 @@ def exercise_api(dsn):
         catalog = call("GET", "/skills")
         pg = next(item for item in catalog if item["name"] == "postgresql")
         assert "postgres" in pg["aliases"] and len(catalog) >= 347
+        suggestions_path = "/skills/suggestions"
+        description = "Нужны Postgres и POSTGRESQL.\nПлюс SQL  Server, C++, C# и PowerBI."
+        suggestions = call("POST", suggestions_path, json={"description": description})
+        assert [item["name"] for item in suggestions] == ["postgresql", "microsoft sql server", "c++", "c#", "power bi"]
+        assert suggestions[0] == {
+            "skill_id": pg["id"], "name": "postgresql", "mention": "Postgres",
+            "context": "Нужны Postgres и POSTGRESQL.",
+        }
+        assert call("POST", suggestions_path, json={"description": "Use PostgreSQLAdmin or go home."}) == []
+        assert call("POST", suggestions_path, json={"description": "Golang and R."})[0]["name"] == "go"
+        for invalid in ("   ", "a" * 20001):
+            call("POST", suggestions_path, 422, json={"description": invalid})
+        assert call("GET", "/skills") == catalog
+        assert call("GET", path)["required_skills"] == []
+        assert call("GET", path)["preferred_skills"] == []
         assert call("POST", "/skills", 201, json={"name": "Postgres"})["id"] == pg["id"]
         call("PUT", "/tracks/qa", json={"name": "Тестирование"})
         call("PUT", path, json={**payload, "track": "qa", "required_skills": ["Postgres", "SQL"],
@@ -288,7 +303,7 @@ def main():
                     with psycopg.connect(restored_dsn, autocommit=True) as restored:
                         assert records(restored) == records(legacy)
                         assert not migrate(restored, MIGRATIONS)
-            print("Clean schema, upgrades, backup, workspace, cohort math, drill-down, CSV and interview calendar export verified.")
+            print("Clean schema, upgrades, backup, workspace, skill suggestions, cohort math, drill-down, CSV and calendar export verified.")
         finally:
             for name in created:
                 admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))

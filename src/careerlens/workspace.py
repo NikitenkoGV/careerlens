@@ -10,6 +10,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from careerlens.importer import add_skill, connect, parse_skills
+from careerlens.skill_suggestions import SkillMatch, suggest_skills
 
 router = APIRouter()
 Level = Literal["learning", "practical", "confident"]
@@ -73,6 +74,19 @@ FROM skills s LEFT JOIN skill_profile p ON s.id=p.skill_id LEFT JOIN learning_pl
 @router.get("/skills", response_model=list[SkillOut])
 def skills(conn: DB):
     return rows(conn, CATALOG + " ORDER BY s.name").fetchall()
+
+
+class SkillSuggestionInput(Input):
+    description: str = Field(min_length=1, max_length=20000)
+
+
+@router.post("/skills/suggestions", response_model=list[SkillMatch])
+def skill_suggestions(payload: SkillSuggestionInput, conn: DB):
+    catalog = conn.execute("""
+        SELECT s.id, s.name, ARRAY(SELECT alias FROM skill_aliases WHERE skill_id = s.id ORDER BY alias)
+        FROM skills s ORDER BY s.id
+    """).fetchall()
+    return suggest_skills(payload.description, catalog)
 
 
 @router.post("/skills", response_model=SkillOut, status_code=201)
