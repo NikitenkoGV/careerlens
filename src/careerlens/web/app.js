@@ -14,7 +14,7 @@ const statuses = {
 const views = {
   skills: ["Мои навыки", "Отметь знакомые навыки и составь план обучения."],
   comparison: ["Сравнение вакансий", "Выбери от двух до пяти вакансий и сравни требования."],
-  settings: ["Справочники", "Управляй направлениями и метками вакансий."],
+  settings: ["Справочники", "Управляй направлениями, метками и версиями резюме."],
   today: ["Сегодня", "Сроки, просроченные действия и ближайшие интервью."],
   vacancies: ["Вакансии", "Сохраняй интересные предложения и планируй отклики."],
   applications: ["Отклики", "Отслеживай этапы и договорённости по каждой вакансии."],
@@ -131,11 +131,11 @@ function salary(item) {
   return [amount, currency, payLabels[item.salary_period]].filter(Boolean).join(" ");
 }
 
-function originalLink(url) {
+function originalLink(url, label = "Источник ↗") {
   try {
     const parsed = new URL(url);
     if (!["http:", "https:"].includes(parsed.protocol)) return null;
-    const link = el("a", "Источник ↗");
+    const link = el("a", label);
     link.href = parsed.href;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
@@ -829,8 +829,10 @@ async function refresh() {
   let endpoint = "/vacancies";
   if (view === "skills" || view === "comparison" || view === "settings") {
     try {
-      if (view === "settings") renderSettings();
-      else if (view === "skills") {
+      if (view === "settings") {
+        const resumes = await api("/resume-versions");
+        if (requestId === identity) renderSettings(resumes);
+      } else if (view === "skills") {
         const data = await api("/skills/gaps?" + new URLSearchParams(skillScreen.track ? { track: skillScreen.track } : {}));
         if (requestId === identity) renderSkills(data);
       } else {
@@ -1006,9 +1008,13 @@ function editAttempt(title, fields, action, after = () => openApplication(vacanc
 onSubmit(editorForm, async () => {
   await saveEditor(Object.fromEntries(new FormData(editorForm)));
   editor.close();
-  await afterEditor();
+  await afterEditor?.();
   refresh();
 });
+
+function resumeName(resume) {
+  return resume.name + (resume.archived ? " · архив" : "");
+}
 
 function showApplicationPlan(item, data) {
   const root = byId("application-plan");
@@ -1026,12 +1032,42 @@ function showApplicationPlan(item, data) {
   for (const [kind, label] of [["task", "Новая задача"], ["interview", "Интервью"], ["note", "Заметка"]]) {
     actions.append(button(label, () => editItem(kind)));
   }
-  actions.append(button("Контакт и резюме", () => editAttempt("Контакт и резюме", [
-    editorField("Контакт", "contact", "textarea", data.contact, 2000),
-    editorField("Версия резюме", "resume_label", "text", data.resume_label, 160),
-  ], (values) => api(prefix + "/profile", { method: "PATCH", json: values }))));
+  const profile = button("Контакт и резюме", async () => {
+    profile.disabled = true;
+    formError(applicationForm);
+    try {
+      const resumes = await api("/resume-versions?include_archived=false");
+      if (!profile.isConnected || !applicationForm.closest("dialog").open) return;
+      const choices = { "": "Без версии из справочника" };
+      for (const resume of resumes) choices[resume.id] = resumeName(resume);
+      if (data.resume && !Object.hasOwn(choices, data.resume.id)) {
+        choices[data.resume.id] = data.resume.name + " · текущая версия";
+      }
+      const fields = [
+        editorField("Контакт", "contact", "textarea", data.contact, 2000),
+        customSelect("Версия резюме", "resume_version_id", choices, data.resume_version_id || ""),
+        editorField("Метка резюме без ссылки", "resume_label", "text", data.resume_label, 160),
+      ];
+      if (!resumes.length) fields.push(el("p", "Добавь версию резюме в разделе «Справочники».", "muted"));
+      editAttempt("Контакт и резюме", fields, (values) => api(prefix + "/profile", {
+        method: "PATCH", json: { ...values, resume_version_id: values.resume_version_id || null },
+      }));
+    } catch (error) {
+      if (profile.isConnected) formError(applicationForm, error.message);
+    } finally {
+      profile.disabled = false;
+    }
+  });
+  actions.append(profile);
   root.replaceChildren(el("h3", "Работа по отклику"), actions);
-  if (data.resume_label) root.append(el("p", "Резюме: " + data.resume_label, "muted"));
+  if (data.resume) {
+    const link = originalLink(data.resume.url, resumeName(data.resume) + " ↗");
+    if (link) {
+      const line = el("p", "Резюме: ", "muted");
+      line.append(link);
+      root.append(line);
+    }
+  } else if (data.resume_label) root.append(el("p", "Резюме: " + data.resume_label, "muted"));
   if (data.contact) root.append(el("p", data.contact, "vacancy-text"));
   for (const entry of data.items) {
     const row = el("article", "", "agenda-row");
@@ -1427,7 +1463,7 @@ function renderComparison(vacancies) {
   workspace.append(buildTable(["Параметр", ...vacancies.map((v) => v.title)], data));
 }
 
-function renderSettings() {
+function renderSettings(resumes) {
   const columns = el("div", "", "today-panels");
   const reload = loadReferenceData;
   const checkbox = (checked) => customSelect("Состояние", "archived",
@@ -1461,6 +1497,30 @@ function renderSettings() {
     }
     columns.append(panel);
   }
+  const resumePanel = el("section", "", "panel");
+  resumePanel.append(el("h2", "Версии резюме"), button("Добавить резюме", () => editAttempt("Новая версия резюме", [
+    editorField("Название версии", "name", "text", "", 160, true),
+    editorField("Ссылка на резюме", "url", "url", "", 2083, true),
+  ], (values) => api("/resume-versions", { method: "POST", json: values }), null)));
+  if (!resumes.length) resumePanel.append(el("p", "Сохрани ссылку, чтобы выбирать эту версию в откликах.", "muted"));
+  for (const resume of resumes) {
+    const row = el("div", "", "agenda-row");
+    const link = originalLink(resume.url, resumeName(resume) + " ↗");
+    const archive = button(resume.archived ? "Вернуть из архива" : "Архивировать", async () => {
+      archive.disabled = true;
+      try {
+        await api("/resume-versions/" + resume.id, { method: "PATCH", json: { archived: !resume.archived } });
+        if (view === "settings") refresh();
+      } catch (error) {
+        if (view === "settings") notify(error.message, true);
+      } finally {
+        archive.disabled = false;
+      }
+    });
+    row.append(link || el("strong", resumeName(resume)), archive);
+    resumePanel.append(row);
+  }
+  columns.append(resumePanel);
   workspace.replaceChildren(columns);
 }
 

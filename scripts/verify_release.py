@@ -32,7 +32,7 @@ def records(conn):
     return {
         table: conn.execute(sql.SQL("SELECT to_jsonb(t) FROM {} AS t ORDER BY to_jsonb(t)").format(sql.Identifier(table))).fetchall()
         for table in ("vacancies", "applications", "application_events", "application_items", "application_event_revisions",
-                      "career_tracks", "vacancy_tags", "skill_profile", "learning_plan", "saved_views")
+                      "career_tracks", "vacancy_tags", "skill_profile", "learning_plan", "saved_views", "resume_versions")
         if conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0] is not None
     }
 
@@ -123,6 +123,32 @@ def exercise_api(dsn):
             call("GET", second_path + "/items/" + item_id + "/calendar.ics", 404)
         call("GET", attempt + "/items/" + interview["id"] + "/calendar.ics", 404)
         assert call("GET", second_path)["contact"] == "HR"
+        assert call("GET", second_path)["resume_label"] == "rev-2"
+        resume_path = "/resume-versions"
+        assert call("GET", resume_path) == []
+        resume_data = {"name": "Аналитик · декабрь", "url": "https://example.test/resumes/december.pdf"}
+        resume = call("POST", resume_path, 201, json=resume_data)
+        call("POST", resume_path, 409, json={**resume_data, "name": resume_data["name"].upper()})
+        for invalid in ("javascript:alert(1)", "https://user:pass@example.test/resume"):
+            call("POST", resume_path, 422, json={**resume_data, "url": invalid})
+        profile_path = second_path + "/profile"
+        call("PATCH", profile_path, 404, json={"resume_version_id": str(uuid4())})
+        assert call("GET", second_path)["contact"] == "HR"
+        call("PATCH", profile_path, json={"contact": "HR", "resume_label": "rev-2", "resume_version_id": resume["id"]})
+        assert call("GET", second_path)["resume"] == resume
+        assert call("GET", attempt)["resume"] is None
+        archived = call("PATCH", resume_path + "/" + resume["id"], json={"archived": True})
+        assert call("GET", resume_path, params={"include_archived": False}) == []
+        assert call("GET", second_path)["resume"] == archived
+        call("PATCH", attempt + "/profile", 409, json={"resume_version_id": resume["id"]})
+        updated = call("PATCH", profile_path, json={"contact": "HR", "resume_label": "rev-2"})
+        assert updated["resume_version_id"] == resume["id"]
+        call("PATCH", profile_path, json={"contact": "HR", "resume_label": "rev-2", "resume_version_id": None})
+        assert call("GET", second_path)["resume"] is None
+        assert call("GET", second_path)["resume_label"] == "rev-2"
+        call("PATCH", resume_path + "/" + resume["id"], json={"archived": False})
+        assert call("GET", resume_path, params={"include_archived": False}) == [resume]
+        call("PATCH", profile_path, json={"contact": "HR", "resume_label": "rev-2", "resume_version_id": resume["id"]})
         assert len(call("GET", "/today", params={"before": occurred(24)})["items"]) == 1
         assert call("GET", "/applications", params={"due_before": occurred(24)})["total"] == 1
         call("PATCH", second_path + "/items/" + task["id"], json={"completed": True})
@@ -271,8 +297,10 @@ def main():
                       (CASE WHEN skills.name='postgres' THEN 'required' ELSE 'preferred' END)::skill_requirement
                     FROM vacancies CROSS JOIN skills WHERE vacancies.url LIKE '%da-001'""")
                 legacy.execute(Path("data/demo-applications.sql").read_text())
+                legacy.execute("UPDATE applications SET resume_label='Метка из старой версии'")
                 before = records(legacy)
-                assert migrate(legacy, MIGRATIONS) == ["004_skills_workspace.sql", "005_skill_catalog.sql", "006_salary_period.sql"]
+                assert migrate(legacy, MIGRATIONS) == ["004_skills_workspace.sql", "005_skill_catalog.sql",
+                                                      "006_salary_period.sql", "007_resume_versions.sql"]
                 assert legacy.execute("""SELECT s.name, vs.requirement FROM vacancy_skills vs
                     JOIN skills s ON s.id=vs.skill_id""").fetchall() == [("postgresql", "required")]
                 assert not migrate(legacy, MIGRATIONS)
@@ -303,7 +331,7 @@ def main():
                     with psycopg.connect(restored_dsn, autocommit=True) as restored:
                         assert records(restored) == records(legacy)
                         assert not migrate(restored, MIGRATIONS)
-            print("Clean schema, upgrades, backup, workspace, skill suggestions, cohort math, drill-down, CSV and calendar export verified.")
+            print("Clean schema, upgrades, backup, resume versions, skill suggestions, reports and calendar export verified.")
         finally:
             for name in created:
                 admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
