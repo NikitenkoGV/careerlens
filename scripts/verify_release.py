@@ -158,6 +158,38 @@ def exercise_api(dsn):
         call("GET", calendar_path, 404)
         call("PATCH", interview_path, json={"completed": False})
         assert client.get("/api/v1" + calendar_path).status_code == 200
+        items_path = second_path + "/items"
+        earlier = call("POST", items_path, 201, json={"kind": "interview", "text": "Раннее интервью", "due_at": occurred(30)})
+        excluded = []
+        for kind, hours, text in (
+            ("interview", 60, "На верхней границе"),
+            ("interview", -6, "Просрочено"),
+            ("interview", 20, "Завершено"),
+            ("task", 22, "Задача без интервью"),
+        ):
+            item = call("POST", items_path, 201, json={"kind": kind, "text": text, "due_at": occurred(hours)})
+            excluded.append(item["id"])
+            if text == "Завершено":
+                call("PATCH", items_path + "/" + item["id"], json={"completed": True})
+        batch_path = "/today/interviews.ics"
+        window = {"before": occurred(60)}
+        batch = client.get("/api/v1" + batch_path, params={**window, "reminder": 30})
+        assert batch.status_code == 200
+        assert batch.headers["content-type"] == "text/calendar; charset=utf-8"
+        assert batch.headers["content-disposition"] == 'attachment; filename="careerlens-interviews.ics"'
+        assert batch.headers["cache-control"] == "no-store"
+        assert all(len(line) <= 75 for line in batch.content.split(b"\r\n"))
+        raw = batch.text.replace("\r\n ", "")
+        assert raw.count("BEGIN:VCALENDAR\r\n") == 1
+        assert raw.count("BEGIN:VEVENT\r\n") == raw.count("END:VEVENT\r\n") == 2
+        assert raw.count("BEGIN:VALARM\r\nTRIGGER:-PT30M\r\nACTION:DISPLAY\r\n") == 2
+        assert raw.index(f"UID:interview-{earlier['id']}@careerlens") < raw.index(uid)
+        assert all(item_id not in raw for item_id in excluded)
+        manual = client.get("/api/v1" + batch_path, params=window)
+        assert manual.status_code == 200 and "BEGIN:VALARM" not in manual.text
+        call("GET", batch_path, 404, params={"before": occurred(1)})
+        call("GET", batch_path, 422, params={**window, "reminder": 45})
+        call("GET", batch_path, 422, params={"before": "2027-01-02T00:00:00"})
         call("PATCH", path + "/flags", json={"favorite": True, "archived": True})
         assert call("GET", "/vacancies", params={"archive": "active"})["total"] == initial
         assert call("GET", "/vacancies", params={"archive": "archived", "favorite": True})["total"] == 1
