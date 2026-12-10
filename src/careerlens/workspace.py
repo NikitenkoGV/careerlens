@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
 from psycopg import Connection, errors
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -49,6 +49,56 @@ class Learning(Input):
 
 class SkillName(Input):
     name: str = Field(min_length=1, max_length=100)
+
+
+class ResumeVersionInput(Input):
+    name: str = Field(min_length=1, max_length=160, pattern=r"^[^\x00]+$")
+    url: HttpUrl
+
+    @field_validator("url")
+    @classmethod
+    def reject_credentials(cls, url: HttpUrl) -> HttpUrl:
+        if url.username is not None or url.password is not None:
+            raise ValueError("Ссылка на резюме должна быть без имени пользователя и пароля.")
+        if len(str(url)) > 2083:
+            raise ValueError("Ссылка на резюме должна быть не длиннее 2083 символов.")
+        return url
+
+
+class ResumeVersionState(Input):
+    archived: bool
+
+
+class ResumeVersion(ResumeVersionInput, ResumeVersionState):
+    id: UUID
+
+
+@router.get("/resume-versions", response_model=list[ResumeVersion])
+def resume_versions(conn: DB, include_archived: bool = True):
+    return rows(conn, """
+        SELECT id, name, url, archived FROM resume_versions
+        WHERE %s OR NOT archived ORDER BY archived, name_key
+    """, (include_archived,)).fetchall()
+
+
+@router.post("/resume-versions", response_model=ResumeVersion, status_code=201)
+def create_resume_version(payload: ResumeVersionInput, conn: DB):
+    try:
+        return rows(conn, """
+            INSERT INTO resume_versions (name, name_key, url) VALUES (%s, %s, %s)
+            RETURNING id, name, url, archived
+        """, (payload.name, payload.name.casefold(), str(payload.url))).fetchone()
+    except errors.UniqueViolation as exc:
+        raise HTTPException(409, "Версия резюме с таким названием уже есть.") from exc
+
+
+@router.patch("/resume-versions/{resume_id}", response_model=ResumeVersion)
+def archive_resume_version(resume_id: UUID, payload: ResumeVersionState, conn: DB):
+    result = rows(conn, "UPDATE resume_versions SET archived=%s WHERE id=%s RETURNING id, name, url, archived",
+                  (payload.archived, resume_id)).fetchone()
+    if result is None:
+        raise HTTPException(404, "Версия резюме не найдена.")
+    return result
 
 
 class SkillOut(BaseModel):

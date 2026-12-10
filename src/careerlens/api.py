@@ -34,7 +34,7 @@ load_dotenv(Path.cwd() / ".env")
 WEB = Path(__file__).with_name("web")
 MAX_CSV_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CareerLens", version="2.2.0", docs_url="/docs")
+app = FastAPI(title="CareerLens", version="2.3.0", docs_url="/docs")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
 app.mount("/assets", StaticFiles(directory=WEB), name="assets")
 app.include_router(workspace.router, prefix="/api/v1")
@@ -171,6 +171,7 @@ class ApplicationProfile(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     contact: str | None = Field(default=None, max_length=2000)
     resume_label: str | None = Field(default=None, max_length=160)
+    resume_version_id: UUID | None = None
 
 
 class AgendaInput(BaseModel):
@@ -266,6 +267,7 @@ class ApplicationOut(BaseModel):
     version: int
     contact: str | None
     resume_label: str | None
+    resume_version_id: UUID | None
     vacancy_id: UUID
     status: Status
     applied_at: datetime | None
@@ -298,6 +300,7 @@ class ApplicationPage(BaseModel):
 
 
 class ApplicationHistory(ApplicationOut):
+    resume: workspace.ResumeVersion | None
     items: list[AgendaItem]
     revisions: list[EventRevision]
     attempts: list[ApplicationOut]
@@ -687,8 +690,12 @@ def application_history(application_id: UUID, conn: DB):
         revisions = select(conn, """SELECT r.* FROM application_event_revisions r
                            JOIN application_events e ON e.id = r.event_id
                            WHERE e.application_id = %s ORDER BY r.id DESC""", (application_id,)).fetchall()
+        resume = None
+        if item["resume_version_id"] is not None:
+            resume = select(conn, "SELECT id, name, url, archived FROM resume_versions WHERE id=%s",
+                            (item["resume_version_id"],)).fetchone()
         return {**item, "events": events, "allowed_statuses": TRANSITIONS[item["status"]],
-                "items": items, "attempts": attempts, "revisions": revisions}
+                "items": items, "attempts": attempts, "revisions": revisions, "resume": resume}
 
 
 @app.patch(PREFIX + "/applications/{application_id}/status", response_model=ApplicationOut)
@@ -759,10 +766,19 @@ def correct_event(application_id: UUID, event_id: int, payload: EventEdit, conn:
 @app.patch(PREFIX + "/applications/{application_id}/profile", response_model=ApplicationOut)
 def set_application_profile(application_id: UUID, payload: ApplicationProfile, conn: DB):
     with conn.transaction():
-        lock_attempt(conn, application_id)
-        return select(conn, """UPDATE applications SET contact=%s, resume_label=%s
+        item = lock_attempt(conn, application_id)
+        resume_id = item["resume_version_id"]
+        if "resume_version_id" in payload.model_fields_set:
+            resume_id = payload.resume_version_id
+        if resume_id is not None and resume_id != item["resume_version_id"]:
+            resume = conn.execute("SELECT archived FROM resume_versions WHERE id=%s FOR SHARE", (resume_id,)).fetchone()
+            if resume is None:
+                raise HTTPException(404, "Версия резюме не найдена.")
+            if resume[0]:
+                raise HTTPException(409, "Версия резюме в архиве. Выбери активную версию.")
+        return select(conn, """UPDATE applications SET contact=%s, resume_label=%s, resume_version_id=%s
                                WHERE id=%s RETURNING *""",
-                      (payload.contact, payload.resume_label, application_id)).fetchone()
+                      (payload.contact, payload.resume_label, resume_id, application_id)).fetchone()
 
 
 @app.post(PREFIX + "/applications/{application_id}/items", status_code=201, response_model=AgendaItem)
